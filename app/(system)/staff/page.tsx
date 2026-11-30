@@ -293,7 +293,8 @@ export default function StaffDashboard() {
       | 'last_restock_date'
       | 'sold_weekly'
       | 'sold_monthly'
-      | 'stock';
+      | 'stock'
+      | 'item_type';
     dir: 'asc' | 'desc';
   }>({ key: 'rank', dir: 'asc' });
   // === NEW: Add Expense Modal ===
@@ -1143,6 +1144,7 @@ export default function StaffDashboard() {
       | 'sold_weekly'
       | 'sold_monthly'
       | 'stock'
+      | 'item_type'
   ) => {
     setTopProductsSort((prev) =>
       prev.key === key
@@ -1150,7 +1152,10 @@ export default function StaffDashboard() {
         : {
             key,
             // Text/rank start A→Z / 1→100; numbers & dates start highest/newest first
-            dir: key === 'rank' || key === 'item_name' ? 'asc' : 'desc',
+            dir:
+              key === 'rank' || key === 'item_name' || key === 'item_type'
+                ? 'asc'
+                : 'desc',
           }
     );
   };
@@ -10210,10 +10215,16 @@ export default function StaffDashboard() {
                 ))}
               </div>
 
-              {/* NEEDS ACTION filter */}
+              {/* NEEDS ACTION filter: every OUT / LOW item (for ordering) */}
               {(() => {
-                const actionCount = topProducts.filter(
-                  (p: any) => getTopProductStatus(p).needsAction
+                const statuses = topProducts.map((p: any) =>
+                  getTopProductStatus(p)
+                );
+                const actionCount = statuses.filter(
+                  (st: any) => st.isOut || st.isLow
+                ).length;
+                const staleCount = statuses.filter(
+                  (st: any) => st.needsAction
                 ).length;
                 return (
                   <button
@@ -10226,7 +10237,8 @@ export default function StaffDashboard() {
                         : 'bg-slate-950 text-red-400 hover:bg-red-500/10'
                     }`}
                   >
-                    ⚠ NEEDS ACTION ({actionCount}) — no restock 2+ wks
+                    ⚠ NEEDS ACTION — OUT / LOW ({actionCount})
+                    {staleCount > 0 && ` · ${staleCount} no restock 2+ wks`}
                   </button>
                 );
               })()}
@@ -10264,6 +10276,14 @@ export default function StaffDashboard() {
                     className="uppercase hover:text-emerald-400"
                   >
                     Last Restock{topSortArrow('last_restock_date')}
+                  </button>
+                  <span>/</span>
+                  <button
+                    onClick={() => sortTopProductsBy('item_type')}
+                    title="Group by Generic / Branded"
+                    className="uppercase hover:text-emerald-400"
+                  >
+                    G/B{topSortArrow('item_type')}
                   </button>
                 </span>
                 <button
@@ -10308,7 +10328,8 @@ export default function StaffDashboard() {
                     .filter(
                       (p: any) =>
                         !topProductsNeedsActionOnly ||
-                        getTopProductStatus(p).needsAction
+                        getTopProductStatus(p).isOut ||
+                        getTopProductStatus(p).isLow
                     )
                     .sort((a: any, b: any) => {
                       const { key, dir } = topProductsSort;
@@ -10319,6 +10340,20 @@ export default function StaffDashboard() {
                           (a.item_name || '').localeCompare(b.item_name || '') *
                           mult
                         );
+                      if (key === 'item_type') {
+                        // ▲ = Generic first, ▼ = Branded first; rank within each group
+                        const order = (t: any) =>
+                          String(t || '').toUpperCase() === 'GENERIC'
+                            ? 0
+                            : String(t || '').toUpperCase() === 'BRANDED'
+                            ? 1
+                            : 2;
+                        const ta = order(a.item_type);
+                        const tb = order(b.item_type);
+                        if (ta === 2 || tb === 2)
+                          return ta - tb || a._rank - b._rank;
+                        return (ta - tb) * mult || a._rank - b._rank;
+                      }
                       if (key === 'last_restock_date') {
                         // Items with no restock date always go to the bottom
                         const da = a.last_restock_date || '';
