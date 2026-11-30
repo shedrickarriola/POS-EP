@@ -276,7 +276,7 @@ export default function StaffDashboard() {
   const [chequeDateModal, setChequeDateModal] = useState<string>('');
   const [collectionNotes, setCollectionNotes] = useState<string>('');
   const [prNumberInput, setPrNumberInput] = useState('');
-  // === NEW: Top 50 Products side pane (visible on StaffHub for everyone) ===
+  // === NEW: Top 100 Products side pane (visible on StaffHub for everyone) ===
   const [topProducts, setTopProducts] = useState<any[]>([]);
   const [topProductsLoading, setTopProductsLoading] = useState(false);
   const [topProductsUpdatedAt, setTopProductsUpdatedAt] = useState<string>('');
@@ -1011,7 +1011,7 @@ export default function StaffDashboard() {
     }
   }, [selectedBranch]);
 
-  // ==================== TOP 50 PRODUCTS SIDE PANE ====================
+  // ==================== TOP 100 PRODUCTS SIDE PANE ====================
   // Loads on StaffHub open / branch change and refreshes every 5 minutes.
   const loadTopProducts = async (branchId: string) => {
     setTopProductsLoading(true);
@@ -1025,7 +1025,7 @@ export default function StaffDashboard() {
         .gt('sold_monthly', 0)
         .order('sold_monthly', { ascending: false })
         .order('sold_weekly', { ascending: false })
-        .limit(50);
+        .limit(100);
       if (error) throw error;
       setTopProducts(data || []);
       setTopProductsUpdatedAt(
@@ -10023,26 +10023,9 @@ export default function StaffDashboard() {
             </div>
           </div>
         )}
-
-        {/* Footer Terminal Log */}
-        <div className="fixed bottom-6 left-6 right-6 max-w-6xl mx-auto">
-          <div className="bg-black/80 backdrop-blur-xl border border-emerald-500/20 p-4 rounded-2xl flex items-center gap-4 shadow-2xl">
-            <div className="bg-emerald-500/20 p-2 rounded-lg text-emerald-500">
-              <Terminal size={16} />
-            </div>
-            <div>
-              <p className="text-[8px] font-black text-emerald-500/50 uppercase tracking-[0.2em]">
-                System_Log_Activity
-              </p>
-              <p className="text-[10px] font-bold text-emerald-100 uppercase tracking-wide">
-                {logStatus || 'Ready for command...'}
-              </p>
-            </div>
-          </div>
-        </div>
       </main>
 
-        {/* ==================== TOP 50 PRODUCTS SIDE PANE ==================== */}
+        {/* ==================== TOP 100 PRODUCTS SIDE PANE ==================== */}
         {showTopProductsPane ? (
           <aside className="w-full xl:w-80 shrink-0 px-6 pb-24 xl:px-0 xl:pr-4 xl:pt-10 xl:pb-4 xl:sticky xl:top-[76px] xl:h-[calc(100vh-76px)]">
             <div className="bg-slate-900/40 border border-emerald-500/30 rounded-3xl p-4 flex flex-col h-full max-h-[600px] xl:max-h-none">
@@ -10050,7 +10033,7 @@ export default function StaffDashboard() {
                 <div>
                   <h4 className="font-black text-emerald-400 text-sm flex items-center gap-2">
                     <TrendingUp size={16} />
-                    TOP 50 PRODUCTS
+                    TOP 100 PRODUCTS
                   </h4>
                   <p className="text-[9px] text-slate-500 uppercase tracking-widest mt-0.5">
                     By monthly sales
@@ -10093,11 +10076,11 @@ export default function StaffDashboard() {
                 />
               </div>
 
-              <div className="grid grid-cols-[18px_1fr_44px_56px] gap-1 px-2 pb-1 text-[8px] font-black text-slate-500 uppercase">
+              <div className="grid grid-cols-[22px_1fr_40px_58px] gap-1 px-2 pb-1 text-[8px] font-black text-slate-500 uppercase">
                 <span>#</span>
-                <span>Item / Restock</span>
-                <span className="text-right">Mo</span>
-                <span className="text-right">Stock</span>
+                <span>Item / Last Restock</span>
+                <span className="text-right">Sold/Mo</span>
+                <span className="text-right">Current Stock</span>
               </div>
 
               <div className="flex-1 overflow-auto space-y-0.5 pr-1 min-h-0">
@@ -10128,13 +10111,7 @@ export default function StaffDashboard() {
                       return (
                         <div
                           key={p.id}
-                          className={`grid grid-cols-[18px_1fr_44px_56px] gap-1 items-center rounded-xl px-2 py-1.5 text-xs transition-colors ${
-                            isOut
-                              ? 'bg-red-500/10 hover:bg-red-500/15'
-                              : isLow
-                              ? 'bg-amber-500/10 hover:bg-amber-500/15'
-                              : 'bg-slate-950 hover:bg-slate-900'
-                          }`}
+                          className="grid grid-cols-[22px_1fr_40px_58px] gap-1 items-center rounded-xl px-2 py-1.5 text-xs bg-slate-950 hover:bg-slate-900 transition-colors"
                         >
                           <span className="font-mono text-[9px] text-slate-500">
                             {p._rank}
@@ -10158,18 +10135,14 @@ export default function StaffDashboard() {
                           >
                             {Number(p.sold_monthly || 0).toLocaleString()}
                           </span>
-                          <span
-                            className={`text-right font-black text-[11px] ${
-                              isOut
-                                ? 'text-red-500'
-                                : isLow
-                                ? 'text-amber-400'
-                                : 'text-emerald-400'
-                            }`}
-                          >
+                          <span className="text-right font-black text-[12px] text-white">
                             {stock.toLocaleString()}
                             {(isOut || isLow) && (
-                              <span className="block text-[8px] leading-none">
+                              <span
+                                className={`block text-[8px] font-bold leading-none mt-0.5 ${
+                                  isOut ? 'text-red-400' : 'text-slate-400'
+                                }`}
+                              >
                                 {isOut ? 'OUT' : 'LOW'}
                               </span>
                             )}
@@ -10180,20 +10153,20 @@ export default function StaffDashboard() {
                 )}
               </div>
 
-              <div className="mt-2 pt-2 border-t border-white/5 flex gap-3 text-[9px] font-bold">
-                <span className="text-red-500">OUT = 0 stock</span>
-                <span className="text-amber-400">LOW = &lt; 1 wk sales</span>
+              <div className="mt-2 pt-2 border-t border-white/5 flex gap-3 text-[9px] text-slate-500">
+                <span>OUT = 0 stock</span>
+                <span>LOW = &lt; 1 week of sales left</span>
               </div>
             </div>
           </aside>
         ) : (
           <button
             onClick={toggleTopProductsPane}
-            title="Show Top 50 Products"
+            title="Show Top 100 Products"
             className="fixed right-0 top-1/2 -translate-y-1/2 z-40 flex items-center gap-1 px-2 py-3 bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-black rounded-l-xl shadow-lg [writing-mode:vertical-rl]"
           >
             <TrendingUp size={12} className="rotate-90" />
-            TOP 50
+            TOP 100
           </button>
         )}
       </div>
