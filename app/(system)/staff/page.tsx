@@ -10350,7 +10350,13 @@ export default function StaffDashboard() {
                       return (
                         <div
                           key={p.id}
-                          className={`grid grid-cols-[22px_1fr_36px_36px_50px] gap-1 items-center rounded-xl px-2 py-1.5 text-xs bg-slate-950 hover:bg-slate-900 transition-colors border-l-2 ${
+                          className={`grid grid-cols-[22px_1fr_36px_36px_50px] gap-1 items-center rounded-xl px-2 py-1.5 text-xs transition-colors border-l-2 ${
+                            isOut
+                              ? 'bg-red-500/10 hover:bg-red-500/15'
+                              : isLow
+                              ? 'bg-amber-500/10 hover:bg-amber-500/15'
+                              : 'bg-slate-950 hover:bg-slate-900'
+                          } ${
                             needsAction ? 'border-red-500/70' : 'border-transparent'
                           }`}
                         >
@@ -10409,12 +10415,20 @@ export default function StaffDashboard() {
                               p._monthBasis ?? p.sold_monthly ?? 0
                             ).toLocaleString()}
                           </span>
-                          <span className="text-right font-black text-[12px] text-white">
+                          <span
+                            className={`text-right font-black text-[12px] ${
+                              isOut
+                                ? 'text-red-400'
+                                : isLow
+                                ? 'text-amber-300'
+                                : 'text-white'
+                            }`}
+                          >
                             {stock.toLocaleString()}
                             {(isOut || isLow) && (
                               <span
                                 className={`block text-[8px] font-bold leading-none mt-0.5 ${
-                                  isOut ? 'text-red-400' : 'text-slate-400'
+                                  isOut ? 'text-red-400' : 'text-amber-300'
                                 }`}
                               >
                                 {isOut ? 'OUT' : 'LOW'}
@@ -10428,8 +10442,10 @@ export default function StaffDashboard() {
               </div>
 
               <div className="mt-2 pt-2 border-t border-white/5 flex flex-wrap gap-x-3 gap-y-0.5 text-[9px] text-slate-500">
-                <span>OUT = 0 stock</span>
-                <span>LOW = &lt; 1 week of sales left</span>
+                <span className="text-red-400">OUT = 0 stock</span>
+                <span className="text-amber-300">
+                  LOW = &lt; 1 week of sales left
+                </span>
                 <span className="text-red-400">
                   ⚠ = OUT/LOW + no restock in 14+ days
                 </span>
