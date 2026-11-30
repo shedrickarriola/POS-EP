@@ -276,6 +276,12 @@ export default function StaffDashboard() {
   const [chequeDateModal, setChequeDateModal] = useState<string>('');
   const [collectionNotes, setCollectionNotes] = useState<string>('');
   const [prNumberInput, setPrNumberInput] = useState('');
+  // === NEW: Top 50 Products side pane (visible on StaffHub for everyone) ===
+  const [topProducts, setTopProducts] = useState<any[]>([]);
+  const [topProductsLoading, setTopProductsLoading] = useState(false);
+  const [topProductsUpdatedAt, setTopProductsUpdatedAt] = useState<string>('');
+  const [topProductsSearch, setTopProductsSearch] = useState('');
+  const [showTopProductsPane, setShowTopProductsPane] = useState(true);
   // === NEW: Add Expense Modal ===
   const [showAddExpenseModal, setShowAddExpenseModal] = useState(false);
   const [newExpenseName, setNewExpenseName] = useState('');
@@ -1004,6 +1010,62 @@ export default function StaffDashboard() {
       loadBranchClientsAndAgents(selectedBranch.id);
     }
   }, [selectedBranch]);
+
+  // ==================== TOP 50 PRODUCTS SIDE PANE ====================
+  // Loads on StaffHub open / branch change and refreshes every 5 minutes.
+  const loadTopProducts = async (branchId: string) => {
+    setTopProductsLoading(true);
+    try {
+      const { data, error } = await supabase
+        .from('inventory')
+        .select(
+          'id, item_name, stock_quantity, sold_weekly, sold_monthly, last_restock_date'
+        )
+        .eq('branch_id', branchId)
+        .gt('sold_monthly', 0)
+        .order('sold_monthly', { ascending: false })
+        .order('sold_weekly', { ascending: false })
+        .limit(50);
+      if (error) throw error;
+      setTopProducts(data || []);
+      setTopProductsUpdatedAt(
+        new Date().toLocaleTimeString('en-PH', {
+          hour: '2-digit',
+          minute: '2-digit',
+        })
+      );
+    } catch (err: any) {
+      console.error('Top products load failed:', err);
+      setTopProducts([]);
+    } finally {
+      setTopProductsLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!selectedBranch?.id) return;
+    const branchId = selectedBranch.id;
+    loadTopProducts(branchId);
+    const interval = setInterval(() => loadTopProducts(branchId), 5 * 60 * 1000);
+    return () => clearInterval(interval);
+  }, [selectedBranch?.id]);
+
+  // Remember whether the pane is collapsed (per device)
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem('staffhub_top_pane');
+      if (saved === 'hidden') setShowTopProductsPane(false);
+    } catch {}
+  }, []);
+  const toggleTopProductsPane = () => {
+    setShowTopProductsPane((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('staffhub_top_pane', next ? 'shown' : 'hidden');
+      } catch {}
+      return next;
+    });
+  };
   // Merge Product Search - Source
   // ==================== MERGE PRODUCT SEARCH - DEBUG VERSION ====================
   // Target Product Search
@@ -4314,7 +4376,8 @@ export default function StaffDashboard() {
         </div>
       </nav>
 
-      <main className="max-w-6xl mx-auto p-6 lg:p-10 pb-24">
+      <div className="flex flex-col xl:flex-row xl:items-start">
+      <main className="flex-1 min-w-0 w-full max-w-6xl mx-auto p-6 lg:p-10 pb-24">
         {/* ==================== OFFICE WORKFLOW - 3 TABLES (COMPACT) ==================== */}
         {/* ==================== OFFICE WORKFLOW - COMPACT FILTERS + SMALL BUTTONS ==================== */}
         {selectedBranch?.is_office_use && (
@@ -9978,6 +10041,162 @@ export default function StaffDashboard() {
           </div>
         </div>
       </main>
+
+        {/* ==================== TOP 50 PRODUCTS SIDE PANE ==================== */}
+        {showTopProductsPane ? (
+          <aside className="w-full xl:w-80 shrink-0 px-6 pb-24 xl:px-0 xl:pr-4 xl:pt-10 xl:pb-4 xl:sticky xl:top-[76px] xl:h-[calc(100vh-76px)]">
+            <div className="bg-slate-900/40 border border-emerald-500/30 rounded-3xl p-4 flex flex-col h-full max-h-[600px] xl:max-h-none">
+              <div className="flex items-start justify-between mb-3">
+                <div>
+                  <h4 className="font-black text-emerald-400 text-sm flex items-center gap-2">
+                    <TrendingUp size={16} />
+                    TOP 50 PRODUCTS
+                  </h4>
+                  <p className="text-[9px] text-slate-500 uppercase tracking-widest mt-0.5">
+                    By monthly sales
+                    {topProductsUpdatedAt && ` · ${topProductsUpdatedAt}`}
+                  </p>
+                </div>
+                <div className="flex gap-1">
+                  <button
+                    onClick={() =>
+                      selectedBranch?.id && loadTopProducts(selectedBranch.id)
+                    }
+                    title="Refresh"
+                    className="p-1.5 rounded-lg bg-slate-800 hover:bg-emerald-500/10 hover:text-emerald-400 text-slate-400 transition-colors"
+                  >
+                    <RefreshCw
+                      size={12}
+                      className={topProductsLoading ? 'animate-spin' : ''}
+                    />
+                  </button>
+                  <button
+                    onClick={toggleTopProductsPane}
+                    title="Hide pane"
+                    className="p-1.5 rounded-lg bg-slate-800 hover:bg-red-500/10 hover:text-red-400 text-slate-400 transition-colors"
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+              </div>
+
+              <div className="relative mb-2">
+                <Search
+                  size={12}
+                  className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-500"
+                />
+                <input
+                  value={topProductsSearch}
+                  onChange={(e) => setTopProductsSearch(e.target.value)}
+                  placeholder="Filter items..."
+                  className="w-full bg-slate-950 border border-white/10 rounded-xl pl-7 pr-3 py-1.5 text-xs outline-none"
+                />
+              </div>
+
+              <div className="grid grid-cols-[18px_1fr_44px_56px] gap-1 px-2 pb-1 text-[8px] font-black text-slate-500 uppercase">
+                <span>#</span>
+                <span>Item / Restock</span>
+                <span className="text-right">Mo</span>
+                <span className="text-right">Stock</span>
+              </div>
+
+              <div className="flex-1 overflow-auto space-y-0.5 pr-1 min-h-0">
+                {topProductsLoading && topProducts.length === 0 ? (
+                  <div className="p-6 text-center text-slate-500 text-xs">
+                    Loading...
+                  </div>
+                ) : topProducts.length === 0 ? (
+                  <div className="p-6 text-center text-slate-500 text-xs">
+                    No sales recorded yet.
+                  </div>
+                ) : (
+                  topProducts
+                    .map((p: any, i: number) => ({ ...p, _rank: i + 1 }))
+                    .filter(
+                      (p: any) =>
+                        !topProductsSearch ||
+                        (p.item_name || '')
+                          .toLowerCase()
+                          .includes(topProductsSearch.toLowerCase())
+                    )
+                    .map((p: any) => {
+                      const stock = Number(p.stock_quantity || 0);
+                      const weekly = Number(p.sold_weekly || 0);
+                      // OUT = no stock; LOW = less than one week of sales left
+                      const isOut = stock <= 0;
+                      const isLow = !isOut && weekly > 0 && stock < weekly;
+                      return (
+                        <div
+                          key={p.id}
+                          className={`grid grid-cols-[18px_1fr_44px_56px] gap-1 items-center rounded-xl px-2 py-1.5 text-xs transition-colors ${
+                            isOut
+                              ? 'bg-red-500/10 hover:bg-red-500/15'
+                              : isLow
+                              ? 'bg-amber-500/10 hover:bg-amber-500/15'
+                              : 'bg-slate-950 hover:bg-slate-900'
+                          }`}
+                        >
+                          <span className="font-mono text-[9px] text-slate-500">
+                            {p._rank}
+                          </span>
+                          <div className="min-w-0 leading-tight">
+                            <div
+                              className="font-bold text-white truncate text-[11px]"
+                              title={p.item_name}
+                            >
+                              {p.item_name}
+                            </div>
+                            <div className="font-mono text-[9px] text-slate-500">
+                              {p.last_restock_date
+                                ? `Restock ${p.last_restock_date}`
+                                : 'No restock date'}
+                            </div>
+                          </div>
+                          <span
+                            className="text-right text-[10px] text-slate-300"
+                            title={`Weekly: ${weekly.toLocaleString()}`}
+                          >
+                            {Number(p.sold_monthly || 0).toLocaleString()}
+                          </span>
+                          <span
+                            className={`text-right font-black text-[11px] ${
+                              isOut
+                                ? 'text-red-500'
+                                : isLow
+                                ? 'text-amber-400'
+                                : 'text-emerald-400'
+                            }`}
+                          >
+                            {stock.toLocaleString()}
+                            {(isOut || isLow) && (
+                              <span className="block text-[8px] leading-none">
+                                {isOut ? 'OUT' : 'LOW'}
+                              </span>
+                            )}
+                          </span>
+                        </div>
+                      );
+                    })
+                )}
+              </div>
+
+              <div className="mt-2 pt-2 border-t border-white/5 flex gap-3 text-[9px] font-bold">
+                <span className="text-red-500">OUT = 0 stock</span>
+                <span className="text-amber-400">LOW = &lt; 1 wk sales</span>
+              </div>
+            </div>
+          </aside>
+        ) : (
+          <button
+            onClick={toggleTopProductsPane}
+            title="Show Top 50 Products"
+            className="fixed right-0 top-1/2 -translate-y-1/2 z-40 flex items-center gap-1 px-2 py-3 bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-black rounded-l-xl shadow-lg [writing-mode:vertical-rl]"
+          >
+            <TrendingUp size={12} className="rotate-90" />
+            TOP 50
+          </button>
+        )}
+      </div>
     </div>
   );
 }
