@@ -282,6 +282,13 @@ export default function StaffDashboard() {
   const [topProductsUpdatedAt, setTopProductsUpdatedAt] = useState<string>('');
   const [topProductsSearch, setTopProductsSearch] = useState('');
   const [showTopProductsPane, setShowTopProductsPane] = useState(true);
+  const [topProductsType, setTopProductsType] = useState<
+    'ALL' | 'GENERIC' | 'BRANDED'
+  >('ALL');
+  const [topProductsSort, setTopProductsSort] = useState<{
+    key: 'rank' | 'item_name' | 'last_restock_date' | 'sold_monthly' | 'stock';
+    dir: 'asc' | 'desc';
+  }>({ key: 'rank', dir: 'asc' });
   // === NEW: Add Expense Modal ===
   const [showAddExpenseModal, setShowAddExpenseModal] = useState(false);
   const [newExpenseName, setNewExpenseName] = useState('');
@@ -1013,16 +1020,22 @@ export default function StaffDashboard() {
 
   // ==================== TOP 100 PRODUCTS SIDE PANE ====================
   // Loads on StaffHub open / branch change and refreshes every 5 minutes.
-  const loadTopProducts = async (branchId: string) => {
+  // type = ALL → top 100 overall; GENERIC / BRANDED → top 100 of that type
+  const loadTopProducts = async (
+    branchId: string,
+    type: 'ALL' | 'GENERIC' | 'BRANDED' = 'ALL'
+  ) => {
     setTopProductsLoading(true);
     try {
-      const { data, error } = await supabase
+      let query = supabase
         .from('inventory')
         .select(
-          'id, item_name, stock_quantity, sold_weekly, sold_monthly, last_restock_date'
+          'id, item_name, item_type, stock, sold_weekly, sold_monthly, last_restock_date'
         )
         .eq('branch_id', branchId)
-        .gt('sold_monthly', 0)
+        .gt('sold_monthly', 0);
+      if (type !== 'ALL') query = query.ilike('item_type', type);
+      const { data, error } = await query
         .order('sold_monthly', { ascending: false })
         .order('sold_weekly', { ascending: false })
         .limit(100);
@@ -1045,10 +1058,14 @@ export default function StaffDashboard() {
   useEffect(() => {
     if (!selectedBranch?.id) return;
     const branchId = selectedBranch.id;
-    loadTopProducts(branchId);
-    const interval = setInterval(() => loadTopProducts(branchId), 5 * 60 * 1000);
+    const type = topProductsType;
+    loadTopProducts(branchId, type);
+    const interval = setInterval(
+      () => loadTopProducts(branchId, type),
+      5 * 60 * 1000
+    );
     return () => clearInterval(interval);
-  }, [selectedBranch?.id]);
+  }, [selectedBranch?.id, topProductsType]);
 
   // Remember whether the pane is collapsed (per device)
   useEffect(() => {
@@ -1057,6 +1074,27 @@ export default function StaffDashboard() {
       if (saved === 'hidden') setShowTopProductsPane(false);
     } catch {}
   }, []);
+  // Click a header to sort; click again to flip direction.
+  const sortTopProductsBy = (
+    key: 'rank' | 'item_name' | 'last_restock_date' | 'sold_monthly' | 'stock'
+  ) => {
+    setTopProductsSort((prev) =>
+      prev.key === key
+        ? { key, dir: prev.dir === 'asc' ? 'desc' : 'asc' }
+        : {
+            key,
+            // Text/rank start A→Z / 1→100; numbers & dates start highest/newest first
+            dir: key === 'rank' || key === 'item_name' ? 'asc' : 'desc',
+          }
+    );
+  };
+  const topSortArrow = (key: string) =>
+    topProductsSort.key === key
+      ? topProductsSort.dir === 'asc'
+        ? ' ▲'
+        : ' ▼'
+      : '';
+
   const toggleTopProductsPane = () => {
     setShowTopProductsPane((prev) => {
       const next = !prev;
@@ -10036,14 +10074,16 @@ export default function StaffDashboard() {
                     TOP 100 PRODUCTS
                   </h4>
                   <p className="text-[9px] text-slate-500 uppercase tracking-widest mt-0.5">
-                    By monthly sales
+                    {topProductsType === 'ALL' ? 'All items' : topProductsType}{' '}
+                    · by monthly sales
                     {topProductsUpdatedAt && ` · ${topProductsUpdatedAt}`}
                   </p>
                 </div>
                 <div className="flex gap-1">
                   <button
                     onClick={() =>
-                      selectedBranch?.id && loadTopProducts(selectedBranch.id)
+                      selectedBranch?.id &&
+                      loadTopProducts(selectedBranch.id, topProductsType)
                     }
                     title="Refresh"
                     className="p-1.5 rounded-lg bg-slate-800 hover:bg-emerald-500/10 hover:text-emerald-400 text-slate-400 transition-colors"
@@ -10063,6 +10103,23 @@ export default function StaffDashboard() {
                 </div>
               </div>
 
+              {/* ALL / GENERIC / BRANDED toggle */}
+              <div className="grid grid-cols-3 gap-1 mb-2 p-1 bg-slate-950 rounded-xl">
+                {(['ALL', 'GENERIC', 'BRANDED'] as const).map((t) => (
+                  <button
+                    key={t}
+                    onClick={() => setTopProductsType(t)}
+                    className={`py-1 text-[9px] font-black rounded-lg transition-colors ${
+                      topProductsType === t
+                        ? 'bg-slate-800 text-white'
+                        : 'text-slate-500 hover:text-slate-300'
+                    }`}
+                  >
+                    {t}
+                  </button>
+                ))}
+              </div>
+
               <div className="relative mb-2">
                 <Search
                   size={12}
@@ -10077,10 +10134,39 @@ export default function StaffDashboard() {
               </div>
 
               <div className="grid grid-cols-[22px_1fr_40px_58px] gap-1 px-2 pb-1 text-[8px] font-black text-slate-500 uppercase">
-                <span>#</span>
-                <span>Item / Last Restock</span>
-                <span className="text-right">Sold/Mo</span>
-                <span className="text-right">Current Stock</span>
+                <button
+                  onClick={() => sortTopProductsBy('rank')}
+                  className="text-left uppercase hover:text-emerald-400"
+                >
+                  #{topSortArrow('rank')}
+                </button>
+                <span className="flex gap-1">
+                  <button
+                    onClick={() => sortTopProductsBy('item_name')}
+                    className="uppercase hover:text-emerald-400"
+                  >
+                    Item{topSortArrow('item_name')}
+                  </button>
+                  <span>/</span>
+                  <button
+                    onClick={() => sortTopProductsBy('last_restock_date')}
+                    className="uppercase hover:text-emerald-400"
+                  >
+                    Last Restock{topSortArrow('last_restock_date')}
+                  </button>
+                </span>
+                <button
+                  onClick={() => sortTopProductsBy('sold_monthly')}
+                  className="text-right uppercase hover:text-emerald-400"
+                >
+                  Sold/Mo{topSortArrow('sold_monthly')}
+                </button>
+                <button
+                  onClick={() => sortTopProductsBy('stock')}
+                  className="text-right uppercase hover:text-emerald-400"
+                >
+                  Current Stock{topSortArrow('stock')}
+                </button>
               </div>
 
               <div className="flex-1 overflow-auto space-y-0.5 pr-1 min-h-0">
@@ -10102,8 +10188,30 @@ export default function StaffDashboard() {
                           .toLowerCase()
                           .includes(topProductsSearch.toLowerCase())
                     )
+                    .sort((a: any, b: any) => {
+                      const { key, dir } = topProductsSort;
+                      const mult = dir === 'asc' ? 1 : -1;
+                      if (key === 'rank') return (a._rank - b._rank) * mult;
+                      if (key === 'item_name')
+                        return (
+                          (a.item_name || '').localeCompare(b.item_name || '') *
+                          mult
+                        );
+                      if (key === 'last_restock_date') {
+                        // Items with no restock date always go to the bottom
+                        const da = a.last_restock_date || '';
+                        const db = b.last_restock_date || '';
+                        if (!da && !db) return a._rank - b._rank;
+                        if (!da) return 1;
+                        if (!db) return -1;
+                        return da.localeCompare(db) * mult;
+                      }
+                      const diff =
+                        (Number(a[key] || 0) - Number(b[key] || 0)) * mult;
+                      return diff !== 0 ? diff : a._rank - b._rank;
+                    })
                     .map((p: any) => {
-                      const stock = Number(p.stock_quantity || 0);
+                      const stock = Number(p.stock || 0);
                       const weekly = Number(p.sold_weekly || 0);
                       // OUT = no stock; LOW = less than one week of sales left
                       const isOut = stock <= 0;
@@ -10124,6 +10232,18 @@ export default function StaffDashboard() {
                               {p.item_name}
                             </div>
                             <div className="font-mono text-[9px] text-slate-500">
+                              {(p.item_type || '').toUpperCase() ===
+                                'BRANDED' && (
+                                <span className="font-sans font-black text-slate-300 mr-1">
+                                  B
+                                </span>
+                              )}
+                              {(p.item_type || '').toUpperCase() ===
+                                'GENERIC' && (
+                                <span className="font-sans font-black text-slate-500 mr-1">
+                                  G
+                                </span>
+                              )}
                               {p.last_restock_date
                                 ? `Restock ${p.last_restock_date}`
                                 : 'No restock date'}
