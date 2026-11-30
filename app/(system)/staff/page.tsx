@@ -1034,20 +1034,74 @@ export default function StaffDashboard() {
   ) => {
     setTopProductsLoading(true);
     try {
-      let query = supabase
-        .from('inventory')
-        .select(
-          'id, item_name, item_type, stock, sold_weekly, sold_monthly, last_restock_date'
-        )
-        .eq('branch_id', branchId)
-        .gt('sold_monthly', 0);
-      if (type !== 'ALL') query = query.ilike('item_type', type);
-      const { data, error } = await query
-        .order('sold_monthly', { ascending: false })
-        .order('sold_weekly', { ascending: false })
-        .limit(100);
+      // Counters reset (weekly Mon 7AM PHT, monthly on the 1st), so we blend
+      // them with the snapshots taken right before each reset:
+      //   Month basis = last month (sold_monthly_snapshot) + this month so far
+      //   Avg / week  = (last week snapshot + this week so far) spread over
+      //                 (7 + days since the weekly reset), × 7
+      const baseCols =
+        'id, item_name, item_type, stock, sold_weekly, sold_monthly, sold_weekly_snapshot, last_restock_date';
+      const buildQuery = (withMonthlySnapshot: boolean) => {
+        let q = supabase
+          .from('inventory')
+          .select(
+            withMonthlySnapshot ? `${baseCols}, sold_monthly_snapshot` : baseCols
+          )
+          .eq('branch_id', branchId);
+        q = withMonthlySnapshot
+          ? q.or('sold_monthly.gt.0,sold_monthly_snapshot.gt.0')
+          : q.gt('sold_monthly', 0);
+        if (type !== 'ALL') q = q.ilike('item_type', type);
+        return q
+          .order(withMonthlySnapshot ? 'sold_monthly_snapshot' : 'sold_monthly', {
+            ascending: false,
+            nullsFirst: false,
+          })
+          .limit(1000);
+      };
+      let { data, error } = await buildQuery(true);
+      // Fallback if sold_monthly_snapshot column hasn't been added yet
+      if (error && (error as any).code === '42703') {
+        ({ data, error } = await buildQuery(false));
+      }
       if (error) throw error;
-      setTopProducts(data || []);
+
+      // Days since the weekly reset (pg_cron 0 23 * * 0 UTC = Mon 7:00 AM PHT)
+      const now = new Date();
+      const lastReset = new Date(
+        Date.UTC(
+          now.getUTCFullYear(),
+          now.getUTCMonth(),
+          now.getUTCDate(),
+          23,
+          0,
+          0
+        )
+      );
+      lastReset.setUTCDate(lastReset.getUTCDate() - lastReset.getUTCDay());
+      if (lastReset > now) lastReset.setUTCDate(lastReset.getUTCDate() - 7);
+      const daysIntoWeek = (now.getTime() - lastReset.getTime()) / 86400000;
+
+      const ranked = ((data as any[]) || [])
+        .map((p: any) => {
+          const snapW = Number(p.sold_weekly_snapshot || 0);
+          const curW = Number(p.sold_weekly || 0);
+          const snapM = Number(p.sold_monthly_snapshot || 0);
+          const curM = Number(p.sold_monthly || 0);
+          return {
+            ...p,
+            _avgWeekly: ((snapW + curW) / (7 + daysIntoWeek)) * 7,
+            _monthBasis: snapM + curM,
+            _lastMonth: snapM,
+          };
+        })
+        .filter((p: any) => p._monthBasis > 0)
+        .sort(
+          (a: any, b: any) =>
+            b._monthBasis - a._monthBasis || b._avgWeekly - a._avgWeekly
+        )
+        .slice(0, 100);
+      setTopProducts(ranked);
       setTopProductsUpdatedAt(
         new Date().toLocaleTimeString('en-PH', {
           hour: '2-digit',
@@ -1115,7 +1169,7 @@ export default function StaffDashboard() {
   //                 → restock it, or look for an alternative
   const getTopProductStatus = (p: any) => {
     const stock = Number(p.stock || 0);
-    const weekly = Number(p.sold_weekly || 0);
+    const weekly = Number(p._avgWeekly ?? p.sold_weekly ?? 0);
     const isOut = stock <= 0;
     const isLow = !isOut && weekly > 0 && stock < weekly;
     const todayPHT = new Date().toLocaleDateString('en-CA', {
@@ -10111,7 +10165,7 @@ export default function StaffDashboard() {
                   </h4>
                   <p className="text-[9px] text-slate-500 uppercase tracking-widest mt-0.5">
                     {topProductsType === 'ALL' ? 'All items' : topProductsType}{' '}
-                    · by monthly sales
+                    · last month + this month
                     {topProductsUpdatedAt && ` · ${topProductsUpdatedAt}`}
                   </p>
                 </div>
@@ -10216,13 +10270,13 @@ export default function StaffDashboard() {
                   onClick={() => sortTopProductsBy('sold_weekly')}
                   className="text-right uppercase hover:text-emerald-400"
                 >
-                  Sold/Wk{topSortArrow('sold_weekly')}
+                  Avg/Wk{topSortArrow('sold_weekly')}
                 </button>
                 <button
                   onClick={() => sortTopProductsBy('sold_monthly')}
                   className="text-right uppercase hover:text-emerald-400"
                 >
-                  Sold/Mo{topSortArrow('sold_monthly')}
+                  Mo+MTD{topSortArrow('sold_monthly')}
                 </button>
                 <button
                   onClick={() => sortTopProductsBy('stock')}
@@ -10274,8 +10328,14 @@ export default function StaffDashboard() {
                         if (!db) return -1;
                         return da.localeCompare(db) * mult;
                       }
+                      const field =
+                        key === 'sold_weekly'
+                          ? '_avgWeekly'
+                          : key === 'sold_monthly'
+                          ? '_monthBasis'
+                          : key;
                       const diff =
-                        (Number(a[key] || 0) - Number(b[key] || 0)) * mult;
+                        (Number(a[field] || 0) - Number(b[field] || 0)) * mult;
                       return diff !== 0 ? diff : a._rank - b._rank;
                     })
                     .map((p: any) => {
@@ -10327,11 +10387,27 @@ export default function StaffDashboard() {
                               </div>
                             )}
                           </div>
-                          <span className="text-right text-[10px] text-slate-300">
-                            {weekly.toLocaleString()}
+                          <span
+                            className="text-right text-[10px] text-slate-300"
+                            title={`Last week: ${Number(
+                              p.sold_weekly_snapshot || 0
+                            ).toLocaleString()} · This week so far: ${Number(
+                              p.sold_weekly || 0
+                            ).toLocaleString()}`}
+                          >
+                            {Math.round(weekly).toLocaleString()}
                           </span>
-                          <span className="text-right text-[10px] text-slate-400">
-                            {Number(p.sold_monthly || 0).toLocaleString()}
+                          <span
+                            className="text-right text-[10px] text-slate-400"
+                            title={`Last month: ${Number(
+                              p._lastMonth || 0
+                            ).toLocaleString()} · This month so far: ${Number(
+                              p.sold_monthly || 0
+                            ).toLocaleString()}`}
+                          >
+                            {Number(
+                              p._monthBasis ?? p.sold_monthly ?? 0
+                            ).toLocaleString()}
                           </span>
                           <span className="text-right font-black text-[12px] text-white">
                             {stock.toLocaleString()}
