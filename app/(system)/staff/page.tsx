@@ -1889,7 +1889,7 @@ export default function StaffDashboard() {
     const { data: collection } = await supabase
       .from('orders')
       .select(
-        'id, order_number, created_date_pht, status, total_amount, agent, client_name, due_date, delivery_date, remaining_balance,notes'
+        'id, order_number, created_date_pht, status, total_amount, agent, client_name, due_date, delivery_date, remaining_balance,notes, dr_number'
       )
       .eq('branch_id', branchId)
       .eq('status', 'FOR COLLECTION')
@@ -1899,6 +1899,182 @@ export default function StaffDashboard() {
     setDeliveryOrders(delivery || []);
     setCollectionOrders(collection || []);
   };
+
+  // ==================== EXPORT FOR DELIVERY / FOR COLLECTION ====================
+  // Uses the SAME filters as the on-screen lists so the file matches what you see.
+  const getFilteredDeliveryOrders = () =>
+    deliveryOrders.filter((order: any) => {
+      const matchesDate =
+        !deliveryFilter.date || order.created_date_pht === deliveryFilter.date;
+      const matchesClient =
+        !deliveryFilter.client ||
+        (order.client_name || '').toLowerCase() ===
+          deliveryFilter.client.toLowerCase();
+      const matchesAgent =
+        !deliveryFilter.agent ||
+        (order.agent || 'MAIN OFFICE').toLowerCase() ===
+          deliveryFilter.agent.toLowerCase();
+      const hasAmount = Number(order.total_amount) !== 0;
+      return matchesDate && matchesClient && matchesAgent && hasAmount;
+    });
+
+  const getFilteredCollectionOrders = () =>
+    collectionOrders.filter((order: any) => {
+      const today = new Date().toISOString().split('T')[0];
+      const isOverdue =
+        showOverdueCollection &&
+        order.due_date &&
+        order.due_date < today &&
+        Number(order.remaining_balance || 0) > 0;
+      if (showOverdueCollection && !isOverdue) return false;
+      const matchesDate =
+        !collectionFilter.date ||
+        order.created_date_pht === collectionFilter.date;
+      const matchesClient =
+        !collectionFilter.client ||
+        (order.client_name || '').toLowerCase() ===
+          collectionFilter.client.toLowerCase();
+      const matchesAgent =
+        !collectionFilter.agent ||
+        (order.agent || 'MAIN OFFICE').toLowerCase() ===
+          collectionFilter.agent.toLowerCase();
+      return matchesDate && matchesClient && matchesAgent;
+    });
+
+  const exportDeliveryOrders = () => {
+    try {
+      const rows = getFilteredDeliveryOrders();
+      if (rows.length === 0) {
+        triggerToast('No FOR DELIVERY orders to export', 'error');
+        return;
+      }
+      const data: any[] = rows.map((o: any) => ({
+        'Order Date': o.created_date_pht || '',
+        'Order #': o.order_number || '',
+        Client: o.client_name || '',
+        Agent: o.agent || 'MAIN OFFICE',
+        'Total Amount': Number(o.total_amount || 0),
+        'Due Date': o.due_date || '',
+        Status: o.status || '',
+      }));
+      data.push({
+        'Order Date': '',
+        'Order #': 'TOTAL',
+        Client: `${rows.length} order(s)`,
+        Agent: '',
+        'Total Amount': rows.reduce(
+          (s: number, o: any) => s + Number(o.total_amount || 0),
+          0
+        ),
+        'Due Date': '',
+        Status: '',
+      });
+      const ws = XLSX.utils.json_to_sheet(data);
+      ws['!cols'] = [
+        { wch: 12 },
+        { wch: 18 },
+        { wch: 32 },
+        { wch: 20 },
+        { wch: 14 },
+        { wch: 12 },
+        { wch: 14 },
+      ];
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, 'For Delivery');
+      const stamp = new Date().toISOString().split('T')[0];
+      XLSX.writeFile(
+        wb,
+        `${selectedBranch?.branch_name || 'Branch'}_For_Delivery_${stamp}.xlsx`
+      );
+      triggerToast(`Exported ${rows.length} FOR DELIVERY order(s)`, 'success');
+    } catch (err: any) {
+      console.error('Export delivery failed:', err);
+      triggerToast('Export failed: ' + (err?.message || err), 'error');
+    }
+  };
+
+  const exportCollectionOrders = () => {
+    try {
+      const rows = getFilteredCollectionOrders();
+      if (rows.length === 0) {
+        triggerToast('No FOR COLLECTION orders to export', 'error');
+        return;
+      }
+      const today = new Date().toISOString().split('T')[0];
+      const data: any[] = rows.map((o: any) => {
+        const total = Number(o.total_amount || 0);
+        const bal = Number(o.remaining_balance || 0);
+        const pastDue = !!(o.due_date && o.due_date < today && bal > 0);
+        return {
+          'Order Date': o.created_date_pht || '',
+          'Order #': o.order_number || '',
+          'DR #': o.dr_number || '',
+          Client: o.client_name || '',
+          Agent: o.agent || 'MAIN OFFICE',
+          'Delivery Date': o.delivery_date || '',
+          'Due Date': o.due_date || '',
+          'Total Amount': total,
+          Paid: total - bal,
+          'Remaining Balance': bal,
+          'Past Due': pastDue ? 'YES' : '',
+          Notes: o.notes || '',
+        };
+      });
+      const sumTotal = rows.reduce(
+        (s: number, o: any) => s + Number(o.total_amount || 0),
+        0
+      );
+      const sumBal = rows.reduce(
+        (s: number, o: any) => s + Number(o.remaining_balance || 0),
+        0
+      );
+      data.push({
+        'Order Date': '',
+        'Order #': 'TOTAL',
+        'DR #': '',
+        Client: `${rows.length} order(s)`,
+        Agent: '',
+        'Delivery Date': '',
+        'Due Date': '',
+        'Total Amount': sumTotal,
+        Paid: sumTotal - sumBal,
+        'Remaining Balance': sumBal,
+        'Past Due': '',
+        Notes: '',
+      });
+      const ws = XLSX.utils.json_to_sheet(data);
+      ws['!cols'] = [
+        { wch: 12 },
+        { wch: 18 },
+        { wch: 12 },
+        { wch: 32 },
+        { wch: 20 },
+        { wch: 13 },
+        { wch: 12 },
+        { wch: 14 },
+        { wch: 14 },
+        { wch: 16 },
+        { wch: 9 },
+        { wch: 50 },
+      ];
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, 'For Collection');
+      XLSX.writeFile(
+        wb,
+        `${selectedBranch?.branch_name || 'Branch'}_For_Collection${
+          showOverdueCollection ? '_PastDue' : ''
+        }_${today}.xlsx`
+      );
+      triggerToast(
+        `Exported ${rows.length} FOR COLLECTION order(s)`,
+        'success'
+      );
+    } catch (err: any) {
+      console.error('Export collection failed:', err);
+      triggerToast('Export failed: ' + (err?.message || err), 'error');
+    }
+  };
+
   // Load Clients and Agents for dropdown filters (Office Use only)
   const loadBranchClientsAndAgents = async (branchId: string) => {
     if (!branchId) return;
@@ -4279,9 +4455,20 @@ export default function StaffDashboard() {
 
               {/* ====================== 2. FOR DELIVERY ====================== */}
               <div className="bg-slate-900/40 border border-blue-500/30 rounded-3xl p-4 flex flex-col h-full">
-                <h4 className="font-black text-blue-400 text-sm mb-3">
-                  🚚 FOR DELIVERY
-                </h4>
+                <div className="flex items-center justify-between mb-3">
+                  <h4 className="font-black text-blue-400 text-sm">
+                    🚚 FOR DELIVERY
+                  </h4>
+                  {/* EXPORT button */}
+                  <button
+                    onClick={exportDeliveryOrders}
+                    title="Export filtered FOR DELIVERY list to Excel"
+                    className="flex items-center gap-1 px-2 py-1 text-[10px] font-black bg-blue-600 hover:bg-blue-500 text-white rounded-lg transition-colors active:scale-95"
+                  >
+                    <FileDown size={12} />
+                    EXPORT
+                  </button>
+                </div>
 
                 <div className="flex gap-2 mb-3">
                   <div className="grid grid-cols-3 gap-2 flex-1">
@@ -4462,6 +4649,16 @@ export default function StaffDashboard() {
                       REVERSE
                     </button>
                   )}
+
+                  {/* EXPORT button */}
+                  <button
+                    onClick={exportCollectionOrders}
+                    title="Export filtered FOR COLLECTION list to Excel"
+                    className="flex items-center gap-1 px-2 py-1 text-[10px] font-black bg-purple-600 hover:bg-purple-500 text-white rounded-lg transition-colors active:scale-95"
+                  >
+                    <FileDown size={12} />
+                    EXPORT
+                  </button>
                 </div>
 
                 <div className="flex gap-2 mb-3">
