@@ -285,8 +285,15 @@ export default function StaffDashboard() {
   const [topProductsType, setTopProductsType] = useState<
     'ALL' | 'GENERIC' | 'BRANDED'
   >('ALL');
+  const [topProductsNeedsActionOnly, setTopProductsNeedsActionOnly] =
+    useState(false);
   const [topProductsSort, setTopProductsSort] = useState<{
-    key: 'rank' | 'item_name' | 'last_restock_date' | 'sold_monthly' | 'stock';
+    key: | 'rank'
+      | 'item_name'
+      | 'last_restock_date'
+      | 'sold_weekly'
+      | 'sold_monthly'
+      | 'stock';
     dir: 'asc' | 'desc';
   }>({ key: 'rank', dir: 'asc' });
   // === NEW: Add Expense Modal ===
@@ -1076,7 +1083,12 @@ export default function StaffDashboard() {
   }, []);
   // Click a header to sort; click again to flip direction.
   const sortTopProductsBy = (
-    key: 'rank' | 'item_name' | 'last_restock_date' | 'sold_monthly' | 'stock'
+    key: | 'rank'
+      | 'item_name'
+      | 'last_restock_date'
+      | 'sold_weekly'
+      | 'sold_monthly'
+      | 'stock'
   ) => {
     setTopProductsSort((prev) =>
       prev.key === key
@@ -1094,6 +1106,30 @@ export default function StaffDashboard() {
         ? ' ▲'
         : ' ▼'
       : '';
+
+  // Stock status for the Top 100 pane.
+  // We order twice a week, so:
+  //  OUT  = 0 stock
+  //  LOW  = less than 1 week of sales left
+  //  NEEDS ACTION = OUT/LOW and not restocked in 14+ days (or never)
+  //                 → restock it, or look for an alternative
+  const getTopProductStatus = (p: any) => {
+    const stock = Number(p.stock || 0);
+    const weekly = Number(p.sold_weekly || 0);
+    const isOut = stock <= 0;
+    const isLow = !isOut && weekly > 0 && stock < weekly;
+    const todayPHT = new Date().toLocaleDateString('en-CA', {
+      timeZone: 'Asia/Manila',
+    });
+    const daysSinceRestock = p.last_restock_date
+      ? Math.floor(
+          (Date.parse(todayPHT) - Date.parse(p.last_restock_date)) / 86400000
+        )
+      : null;
+    const staleRestock = daysSinceRestock === null || daysSinceRestock >= 14;
+    const needsAction = (isOut || isLow) && staleRestock;
+    return { stock, weekly, isOut, isLow, daysSinceRestock, needsAction };
+  };
 
   const toggleTopProductsPane = () => {
     setShowTopProductsPane((prev) => {
@@ -10065,7 +10101,7 @@ export default function StaffDashboard() {
 
         {/* ==================== TOP 100 PRODUCTS SIDE PANE ==================== */}
         {showTopProductsPane ? (
-          <aside className="w-full xl:w-80 shrink-0 px-6 pb-24 xl:px-0 xl:pr-4 xl:pt-10 xl:pb-4 xl:sticky xl:top-[76px] xl:h-[calc(100vh-76px)]">
+          <aside className="w-full xl:w-96 shrink-0 px-6 pb-24 xl:px-0 xl:pr-4 xl:pt-10 xl:pb-4 xl:sticky xl:top-[76px] xl:h-[calc(100vh-76px)]">
             <div className="bg-slate-900/40 border border-emerald-500/30 rounded-3xl p-4 flex flex-col h-full max-h-[600px] xl:max-h-none">
               <div className="flex items-start justify-between mb-3">
                 <div>
@@ -10120,6 +10156,27 @@ export default function StaffDashboard() {
                 ))}
               </div>
 
+              {/* NEEDS ACTION filter */}
+              {(() => {
+                const actionCount = topProducts.filter(
+                  (p: any) => getTopProductStatus(p).needsAction
+                ).length;
+                return (
+                  <button
+                    onClick={() =>
+                      setTopProductsNeedsActionOnly(!topProductsNeedsActionOnly)
+                    }
+                    className={`mb-2 py-1.5 text-[9px] font-black rounded-xl transition-colors ${
+                      topProductsNeedsActionOnly
+                        ? 'bg-red-600 text-white'
+                        : 'bg-slate-950 text-red-400 hover:bg-red-500/10'
+                    }`}
+                  >
+                    ⚠ NEEDS ACTION ({actionCount}) — no restock 2+ wks
+                  </button>
+                );
+              })()}
+
               <div className="relative mb-2">
                 <Search
                   size={12}
@@ -10133,7 +10190,7 @@ export default function StaffDashboard() {
                 />
               </div>
 
-              <div className="grid grid-cols-[22px_1fr_40px_58px] gap-1 px-2 pb-1 text-[8px] font-black text-slate-500 uppercase">
+              <div className="grid grid-cols-[22px_1fr_36px_36px_50px] gap-1 px-2 pb-1 text-[8px] font-black text-slate-500 uppercase">
                 <button
                   onClick={() => sortTopProductsBy('rank')}
                   className="text-left uppercase hover:text-emerald-400"
@@ -10156,6 +10213,12 @@ export default function StaffDashboard() {
                   </button>
                 </span>
                 <button
+                  onClick={() => sortTopProductsBy('sold_weekly')}
+                  className="text-right uppercase hover:text-emerald-400"
+                >
+                  Sold/Wk{topSortArrow('sold_weekly')}
+                </button>
+                <button
                   onClick={() => sortTopProductsBy('sold_monthly')}
                   className="text-right uppercase hover:text-emerald-400"
                 >
@@ -10165,7 +10228,7 @@ export default function StaffDashboard() {
                   onClick={() => sortTopProductsBy('stock')}
                   className="text-right uppercase hover:text-emerald-400"
                 >
-                  Current Stock{topSortArrow('stock')}
+                  Stock{topSortArrow('stock')}
                 </button>
               </div>
 
@@ -10187,6 +10250,11 @@ export default function StaffDashboard() {
                         (p.item_name || '')
                           .toLowerCase()
                           .includes(topProductsSearch.toLowerCase())
+                    )
+                    .filter(
+                      (p: any) =>
+                        !topProductsNeedsActionOnly ||
+                        getTopProductStatus(p).needsAction
                     )
                     .sort((a: any, b: any) => {
                       const { key, dir } = topProductsSort;
@@ -10211,15 +10279,20 @@ export default function StaffDashboard() {
                       return diff !== 0 ? diff : a._rank - b._rank;
                     })
                     .map((p: any) => {
-                      const stock = Number(p.stock || 0);
-                      const weekly = Number(p.sold_weekly || 0);
-                      // OUT = no stock; LOW = less than one week of sales left
-                      const isOut = stock <= 0;
-                      const isLow = !isOut && weekly > 0 && stock < weekly;
+                      const {
+                        stock,
+                        weekly,
+                        isOut,
+                        isLow,
+                        daysSinceRestock,
+                        needsAction,
+                      } = getTopProductStatus(p);
                       return (
                         <div
                           key={p.id}
-                          className="grid grid-cols-[22px_1fr_40px_58px] gap-1 items-center rounded-xl px-2 py-1.5 text-xs bg-slate-950 hover:bg-slate-900 transition-colors"
+                          className={`grid grid-cols-[22px_1fr_36px_36px_50px] gap-1 items-center rounded-xl px-2 py-1.5 text-xs bg-slate-950 hover:bg-slate-900 transition-colors border-l-2 ${
+                            needsAction ? 'border-red-500/70' : 'border-transparent'
+                          }`}
                         >
                           <span className="font-mono text-[9px] text-slate-500">
                             {p._rank}
@@ -10245,14 +10318,19 @@ export default function StaffDashboard() {
                                 </span>
                               )}
                               {p.last_restock_date
-                                ? `Restock ${p.last_restock_date}`
+                                ? `Restock ${p.last_restock_date} (${daysSinceRestock}d)`
                                 : 'No restock date'}
                             </div>
+                            {needsAction && (
+                              <div className="text-[9px] font-bold text-red-400 leading-tight mt-0.5">
+                                ⚠ Restock now or find alternative
+                              </div>
+                            )}
                           </div>
-                          <span
-                            className="text-right text-[10px] text-slate-300"
-                            title={`Weekly: ${weekly.toLocaleString()}`}
-                          >
+                          <span className="text-right text-[10px] text-slate-300">
+                            {weekly.toLocaleString()}
+                          </span>
+                          <span className="text-right text-[10px] text-slate-400">
                             {Number(p.sold_monthly || 0).toLocaleString()}
                           </span>
                           <span className="text-right font-black text-[12px] text-white">
@@ -10273,9 +10351,12 @@ export default function StaffDashboard() {
                 )}
               </div>
 
-              <div className="mt-2 pt-2 border-t border-white/5 flex gap-3 text-[9px] text-slate-500">
+              <div className="mt-2 pt-2 border-t border-white/5 flex flex-wrap gap-x-3 gap-y-0.5 text-[9px] text-slate-500">
                 <span>OUT = 0 stock</span>
                 <span>LOW = &lt; 1 week of sales left</span>
+                <span className="text-red-400">
+                  ⚠ = OUT/LOW + no restock in 14+ days
+                </span>
               </div>
             </div>
           </aside>
