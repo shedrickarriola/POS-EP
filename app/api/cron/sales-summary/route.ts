@@ -5869,8 +5869,6 @@ export async function GET(request: Request) {
         const agentRowsY = Array.from(agentMapY.entries())
           .filter(([, a]) => a.collGenNet !== 0 || a.collected !== 0 || a.sales !== 0 || a.pdc !== 0)
           .sort(([ka, a], [kb, b]) => Number(isHouseKey(ka)) - Number(isHouseKey(kb)) || b.collGenNet - a.collGenNet);
-        const rankedAgentsY = agentRowsY.filter(([k]) => !isHouseKey(k));
-        const topAgentY = rankedAgentsY[0]?.[1];
         const agentTotY = {
           collGenNet: agentRowsY.reduce((s, [, a]) => s + a.collGenNet, 0),
           collected: agentRowsY.reduce((s, [, a]) => s + a.collected, 0),
@@ -5935,6 +5933,41 @@ export async function GET(request: Request) {
           daysHit: agentsWithQuotaY.reduce((s, [k]) => s + (agentQuotaY.get(k)?.daysHit || 0), 0),
         };
 
+        // ── Ranking rule for BOTH the agent and PA tables (the trophy goes to #1) ──
+        //  Tier 1: 150+ days with a quota → highest hit rate (days hit ÷ quota days); ties → more days hit
+        //  Tier 2: under 150 quota days   → most days hit; ties → higher hit rate
+        //  Tier 3: no quota at all         → by collections (agents) / sales (PAs)
+        //  House rows (MAIN OFFICE / UNASSIGNED) always last and never ranked.
+        // Remaining ties fall back to collections (agents) / sales (PAs).
+        const RANK_MIN_QUOTA_DAYS = 150;
+        type RankKeyY = { house: boolean; hit: number; of: number; tie: number };
+        const compareConsistencyY = (x: RankKeyY, y: RankKeyY) => {
+          if (x.house !== y.house) return x.house ? 1 : -1;
+          const tier = (r: RankKeyY) => (r.of <= 0 ? 3 : r.of >= RANK_MIN_QUOTA_DAYS ? 1 : 2);
+          const tx = tier(x);
+          const ty = tier(y);
+          if (tx !== ty) return tx - ty;
+          const rx = x.of > 0 ? x.hit / x.of : 0;
+          const ry = y.of > 0 ? y.hit / y.of : 0;
+          if (tx === 1) {
+            if (ry !== rx) return ry - rx;
+            if (y.hit !== x.hit) return y.hit - x.hit;
+          } else if (tx === 2) {
+            if (y.hit !== x.hit) return y.hit - x.hit;
+            if (ry !== rx) return ry - rx;
+          }
+          return y.tie - x.tie;
+        };
+        const agentRankKeyY = (key: string, a: AgentYear): RankKeyY => ({
+          house: isHouseKey(key),
+          hit: agentQuotaY.get(key)?.daysHit || 0,
+          of: agentQuotaY.get(key)?.days || 0,
+          tie: a.collGenNet,
+        });
+        agentRowsY.sort(([ka, a], [kb, b]) => compareConsistencyY(agentRankKeyY(ka, a), agentRankKeyY(kb, b)));
+        const rankedAgentsY = agentRowsY.filter(([k]) => !isHouseKey(k));
+        const topAgentY = rankedAgentsY[0]?.[1];
+
         // Top 10 clients per agent, ranked by sales (agents in the same order as the Top Agent table)
         const agentClientGroupsY = agentRowsY
           .map(([key, a]) => {
@@ -5991,7 +6024,6 @@ export async function GET(request: Request) {
         });
         const paRowsY = Array.from(paMapY.entries())
           .sort(([ka, a], [kb, b]) => Number(ka === 'UNASSIGNED') - Number(kb === 'UNASSIGNED') || b.sales - a.sales);
-        const topPaY = paRowsY.find(([k]) => k !== 'UNASSIGNED')?.[1];
         const paSalesTotalY = paRowsY.reduce((s, [, p]) => s + p.sales, 0);
         const paOrdersTotalY = paRowsY.reduce((s, [, p]) => s + p.orders, 0);
 
@@ -6057,6 +6089,14 @@ export async function GET(request: Request) {
           (t, q) => ({ daysWorked: t.daysWorked + q.daysWorked, quota: t.quota + q.quota, quotaGenNet: t.quotaGenNet + q.quotaGenNet, daysHit: t.daysHit + q.daysHit, quotaDays: t.quotaDays + q.quotaDays }),
           { daysWorked: 0, quota: 0, quotaGenNet: 0, daysHit: 0, quotaDays: 0 }
         );
+        // Same ranking rule as the agents (150+ quota days → hit rate, else days hit, then sales)
+        paRowsY.sort(([ka, a], [kb, b]) =>
+          compareConsistencyY(
+            { house: ka === 'UNASSIGNED', hit: paQuotaY.get(ka)?.daysHit || 0, of: paQuotaY.get(ka)?.quotaDays || 0, tie: a.sales },
+            { house: kb === 'UNASSIGNED', hit: paQuotaY.get(kb)?.daysHit || 0, of: paQuotaY.get(kb)?.quotaDays || 0, tie: b.sales }
+          )
+        );
+        const topPaY = paRowsY.find(([k]) => k !== 'UNASSIGNED')?.[1];
 
         // ════════════════════════════════════
         // BUILD EMAIL HTML
@@ -6070,12 +6110,13 @@ export async function GET(request: Request) {
         const card = (label: string, value: string, sub: string, bg: string, border: string, color: string) =>
           `<div style="flex:1;min-width:140px;background:${bg};border:2px solid ${border};border-radius:10px;padding:16px;text-align:center;"><div style="font-size:10px;font-weight:700;color:${color};letter-spacing:2px;text-transform:uppercase;margin-bottom:6px;">${label}</div><div style="font-size:20px;font-weight:900;color:${color};font-family:monospace;">${value}</div><div style="font-size:10px;color:#64748b;margin-top:4px;">${sub}</div></div>`;
         const netColor = (n: number) => (n >= 0 ? '#16a34a' : '#dc2626');
-        // % of quota: green ≥100, amber ≥75, red below — same thresholds as the Quota Report tables
-        const quotaPctCell = (actual: number, quota: number, sub = '') => {
-          if (quota <= 0) return `<td style="padding:9px 12px;text-align:center;color:#94a3b8;">—</td>`;
+        // % of quota, shown INSIDE the Yearly Quota cell: green ≥100, amber ≥75, red below
+        // (same thresholds as the Quota Report tables)
+        const quotaPctInline = (actual: number, quota: number, label: string) => {
+          if (quota <= 0) return '';
           const pct = (actual / quota) * 100;
           const c = pct >= 100 ? '#16a34a' : pct >= 75 ? '#d97706' : '#dc2626';
-          return `<td style="padding:9px 12px;text-align:center;"><span style="font-weight:800;color:${c};">${pct.toFixed(1)}%${pct >= 100 ? ' ✓' : ''}</span>${sub ? `<br><span style="font-size:10px;color:#94a3b8;font-family:monospace;">${sub}</span>` : ''}</td>`;
+          return `<span style="font-size:10px;color:#64748b;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-serif;">${label} </span><span style="font-weight:800;color:${c};">${pct.toFixed(1)}%${pct >= 100 ? ' ✓' : ''}</span>`;
         };
         // "31 / 254" + hit-rate bar (green 75%+, amber 50%+, red below) — used by the agent and PA tables
         const daysHitCell = (hit: number, of: number) => {
@@ -6190,26 +6231,27 @@ export async function GET(request: Request) {
               <!-- ══════ SECTION 2: OFFICE AWARDS ══════ -->
               ${bigHeader('🏢 Office Awards', `${officeBranchesY.map((b: any) => b.branch_name).join(', ')} • ${yearLabel}`, '#0f4c75')}
 
-              ${sectionTitle('Top Agent — by Collections', '#0d9488')}
+              ${sectionTitle('Top Agent — by Days Hit Quota', '#0d9488')}
               ${topAgentY
-                ? trophy(`Top Agent of ${yearLabel}`, topAgentY.name, `${fmt(topAgentY.collGenNet)} collected (generic net) • ${fmt(topAgentY.sales)} sales${(agentQuotaY.get(rankedAgentsY[0][0])?.quota || 0) > 0 ? ` • ${pctOf(topAgentY.collGenNet, agentQuotaY.get(rankedAgentsY[0][0])!.quota)} of quota • hit quota ${agentQuotaY.get(rankedAgentsY[0][0])!.daysHit} of ${agentQuotaY.get(rankedAgentsY[0][0])!.days} days` : ''}`)
+                ? trophy(`Top Agent of ${yearLabel}`, topAgentY.name, `${(() => {
+                    const q = agentQuotaY.get(rankedAgentsY[0][0]);
+                    return q && q.days > 0 ? `Hit quota ${q.daysHit} of ${q.days} days (${pctOf(q.daysHit, q.days)}) • ` : '';
+                  })()}${fmt(topAgentY.collGenNet)} collected (generic net) • ${fmt(topAgentY.sales)} sales${(agentQuotaY.get(rankedAgentsY[0][0])?.quota || 0) > 0 ? ` • ${pctOf(topAgentY.collGenNet, agentQuotaY.get(rankedAgentsY[0][0])!.quota)} of yearly quota` : ''}`)
                 : '<p style="color:#94a3b8;font-style:italic;font-size:12px;">No agent collections recorded this year.</p>'}
               ${agentRowsY.length > 0 ? `
               <div style="overflow-x:auto;border-radius:10px;border:1px solid #99f6e4;margin-bottom:8px;">
-                <table style="width:100%;border-collapse:collapse;font-size:12px;min-width:1180px;">
+                <table style="width:100%;border-collapse:collapse;font-size:12px;min-width:1000px;">
                   <thead>
                     <tr style="background:#1e293b;color:#94a3b8;text-align:left;">
                       ${th('Rank', 'center')}
                       ${th('Agent')}
                       ${th('Days Hit Quota<br><span style="font-size:8px;text-transform:none;letter-spacing:0;">hit / Mon–Sat days</span>', 'center', 'background:#334155;color:#e2e8f0;')}
-                      ${th('Collected<br><span style="font-size:8px;text-transform:none;letter-spacing:0;">generic net · ranking basis</span>', 'right', 'background:#134e4a;color:#5eead4;')}
+                      ${th('Collected<br><span style="font-size:8px;text-transform:none;letter-spacing:0;">generic net</span>', 'right', 'background:#134e4a;color:#5eead4;')}
                       ${th('Total Collected', 'right')}
                       ${th('PDC<br><span style="font-size:8px;text-transform:none;letter-spacing:0;">not included</span>', 'right')}
                       ${th('Sales', 'right')}
                       ${th('# SOs', 'center')}
-                      ${th('Yearly Quota<br><span style="font-size:8px;text-transform:none;letter-spacing:0;">daily × Mon–Sat days</span>', 'right', 'background:#334155;color:#e2e8f0;')}
-                      ${th('Collected<br><span style="font-size:8px;text-transform:none;letter-spacing:0;">% of quota</span>', 'center')}
-                      ${th('Sales<br><span style="font-size:8px;text-transform:none;letter-spacing:0;">% of quota · generic net</span>', 'center')}
+                      ${th('Yearly Quota<br><span style="font-size:8px;text-transform:none;letter-spacing:0;">collections · daily × Mon–Sat days</span>', 'right', 'background:#334155;color:#e2e8f0;')}
                     </tr>
                   </thead>
                   <tbody>
@@ -6229,11 +6271,9 @@ export async function GET(request: Request) {
                       ${(() => {
                         const q = agentQuotaY.get(key) || { daily: 0, days: 0, quota: 0 };
                         return q.quota > 0
-                          ? `<td style="padding:9px 12px;text-align:right;font-family:monospace;color:#334155;background:#f8fafc;white-space:nowrap;">${fmt(q.quota)}<br><span style="font-size:10px;color:#94a3b8;">${fmt(q.daily)}/day × ${q.days} days</span></td>`
+                          ? `<td style="padding:9px 12px;text-align:right;font-family:monospace;color:#334155;background:#f8fafc;white-space:nowrap;"><span style="font-weight:700;">${fmt(q.quota)}</span><br><span style="font-size:10px;color:#94a3b8;">${fmt(q.daily)}/day × ${q.days} days</span><br>${quotaPctInline(a.collGenNet, q.quota, 'Collected')}<br>${quotaPctInline(a.salesGenNet, q.quota, 'Sales')}</td>`
                           : `<td style="padding:9px 12px;text-align:right;color:#94a3b8;background:#f8fafc;font-size:11px;">${isHouseKey(key) ? '—' : 'No quota set'}</td>`;
                       })()}
-                      ${quotaPctCell(a.collGenNet, agentQuotaY.get(key)?.quota || 0)}
-                      ${quotaPctCell(a.salesGenNet, agentQuotaY.get(key)?.quota || 0, fmt(a.salesGenNet))}
                     </tr>`;
                       })
                       .join('')}
@@ -6245,14 +6285,12 @@ export async function GET(request: Request) {
                       <td style="padding:10px 12px;text-align:right;font-family:monospace;font-weight:800;color:#fbbf24;">${agentTotY.pdc > 0 ? fmt(agentTotY.pdc) : '—'}</td>
                       <td style="padding:10px 12px;text-align:right;font-family:monospace;font-weight:800;color:#c4b5fd;">${fmt(agentTotY.sales)}</td>
                       <td style="padding:10px 12px;text-align:center;font-weight:800;color:#94a3b8;">${agentTotY.soCount}</td>
-                      <td style="padding:10px 12px;text-align:right;font-family:monospace;font-weight:800;color:#e2e8f0;background:#334155;">${agentQuotaTotY.quota > 0 ? fmt(agentQuotaTotY.quota) : '—'}</td>
-                      <td style="padding:10px 12px;text-align:center;font-weight:800;">${quotaPctTotal(agentQuotaTotY.collGenNet, agentQuotaTotY.quota)}</td>
-                      <td style="padding:10px 12px;text-align:center;font-weight:800;">${quotaPctTotal(agentQuotaTotY.salesGenNet, agentQuotaTotY.quota)}</td>
+                      <td style="padding:10px 12px;text-align:right;font-family:monospace;font-weight:800;color:#e2e8f0;background:#334155;white-space:nowrap;">${agentQuotaTotY.quota > 0 ? `${fmt(agentQuotaTotY.quota)}<br><span style="font-size:10px;font-weight:600;color:#94a3b8;">Collected</span> ${quotaPctTotal(agentQuotaTotY.collGenNet, agentQuotaTotY.quota)}<br><span style="font-size:10px;font-weight:600;color:#94a3b8;">Sales</span> ${quotaPctTotal(agentQuotaTotY.salesGenNet, agentQuotaTotY.quota)}` : '—'}</td>
                     </tr>
                   </tbody>
                 </table>
               </div>
-              <p style="margin:8px 2px 24px 2px;color:#94a3b8;font-size:10px;line-height:1.5;">Ranked by <strong>Collected (generic net)</strong> — same rules as the Agent Quota Checker: only the generic − discount share of each payment counts (branded never counts; payments with no linked SO don't count). Cash, online and dated cheques count; post-dated cheques don't and are shown separately. Total Collected = everything collected this year except PDCs. Sales = this year's SOs. Office accounts excluded throughout. <strong>Yearly Quota</strong> = the agent's daily quota (weekly quota ÷ 6) × the Mon–Sat days from their first SO or payment this year to ${yearEnd} — the POS started this year, so nobody is measured against days before they were on it. The quota is generic-net, so both % columns are generic net: Collected % uses Collected (generic net), Sales % uses generic − discount of their SOs (shown under the %). <strong>Days Hit Quota</strong> = Mon–Sat days their counted generic-net collections that day reached the daily quota — the same check as the daily ₱200 incentive (Sunday collections count toward the year but have no daily quota). Totals cover agents with a quota only.</p>
+              <p style="margin:8px 2px 24px 2px;color:#94a3b8;font-size:10px;line-height:1.5;"><strong>Ranking</strong> (the trophy goes to #1): agents with ${RANK_MIN_QUOTA_DAYS}+ quota days are ranked first, by highest hit rate (days hit ÷ quota days); agents under ${RANK_MIN_QUOTA_DAYS} days follow, by most days hit; agents with no quota are last, by collections. <strong>Collected (generic net)</strong> — same rules as the Agent Quota Checker: only the generic − discount share of each payment counts (branded never counts; payments with no linked SO don't count). Cash, online and dated cheques count; post-dated cheques don't and are shown separately. Total Collected = everything collected this year except PDCs. Sales = this year's SOs. Office accounts excluded throughout. <strong>Yearly Quota</strong> = the agent's daily quota (weekly quota ÷ 6) × the Mon–Sat days from their first SO or payment this year to ${yearEnd} — the POS started this year, so nobody is measured against days before they were on it. The quota is a <strong>collection</strong> quota (generic net). Under the amount: <strong>Collected %</strong> = Collected (generic net) vs the quota — the real quota measure; <strong>Sales %</strong> = generic − discount of their SOs vs the same quota, for reference. <strong>Days Hit Quota</strong> = Mon–Sat days their counted generic-net collections that day reached the daily quota — the same check as the daily ₱200 incentive (Sunday collections count toward the year but have no daily quota). Totals cover agents with a quota only.</p>
               ` : ''}
 
               ${sectionTitle('Top 10 Clients per Agent — by Sales', '#f59e0b')}
@@ -6368,16 +6406,19 @@ export async function GET(request: Request) {
                 </table>
               </div>
 
-              ${sectionTitle('Top PA — Overall Sales, All Drugstore Branches', '#8b5cf6')}
+              ${sectionTitle('Top PA — by Days Hit Quota, All Drugstore Branches', '#8b5cf6')}
               ${topPaY
-                ? trophy(`Top PA of ${yearLabel}`, topPaY.name, `${fmt(topPaY.sales)} sales • ${topPaY.orders.toLocaleString()} orders • ${pctOf(topPaY.sales, paSalesTotalY)} of all drugstore orders${(() => {
+                ? trophy(`Top PA of ${yearLabel}`, topPaY.name, `${(() => {
                     const q = paQuotaY.get(paRowsY.find(([k]) => k !== 'UNASSIGNED')![0]);
-                    return q && q.quota > 0 ? ` • ${pctOf(q.quotaGenNet, q.quota)} of quota • hit quota ${q.daysHit} of ${q.quotaDays} days` : '';
+                    return q && q.quotaDays > 0 ? `Hit quota ${q.daysHit} of ${q.quotaDays} days (${pctOf(q.daysHit, q.quotaDays)}) • ` : '';
+                  })()}${fmt(topPaY.sales)} sales • ${topPaY.orders.toLocaleString()} orders${(() => {
+                    const q = paQuotaY.get(paRowsY.find(([k]) => k !== 'UNASSIGNED')![0]);
+                    return q && q.quota > 0 ? ` • ${pctOf(q.quotaGenNet, q.quota)} of yearly quota` : '';
                   })()}`)
                 : '<p style="color:#94a3b8;font-style:italic;font-size:12px;">No drugstore orders recorded this year.</p>'}
               ${paRowsY.length > 0 ? `
               <div style="overflow-x:auto;border-radius:10px;border:1px solid #e9d5ff;margin-bottom:8px;">
-                <table style="width:100%;border-collapse:collapse;font-size:12px;min-width:1180px;">
+                <table style="width:100%;border-collapse:collapse;font-size:12px;min-width:1080px;">
                   <thead>
                     <tr style="background:#1e293b;color:#94a3b8;text-align:left;">
                       ${th('Rank', 'center')}
@@ -6388,9 +6429,8 @@ export async function GET(request: Request) {
                       ${th('# Orders', 'center')}
                       ${th('Total Sales', 'right', 'background:#4c1d95;color:#ddd6fe;')}
                       ${th('% of Drugstore', 'center')}
-                      ${th('Yearly Quota<br><span style="font-size:8px;text-transform:none;letter-spacing:0;">sum of daily quotas</span>', 'right')}
+                      ${th('Yearly Quota<br><span style="font-size:8px;text-transform:none;letter-spacing:0;">sum of daily quotas · % reached</span>', 'right')}
                       ${th('Generic Net<br><span style="font-size:8px;text-transform:none;letter-spacing:0;">on quota days</span>', 'right')}
-                      ${th('% of Quota', 'center')}
                     </tr>
                   </thead>
                   <tbody>
@@ -6422,9 +6462,8 @@ export async function GET(request: Request) {
                           <span style="font-weight:700;color:#7c3aed;font-size:11px;white-space:nowrap;">${share.toFixed(1)}%</span>
                         </div>
                       </td>
-                      ${q && q.quota > 0 ? `<td style="padding:9px 12px;text-align:right;font-family:monospace;color:#334155;">${fmt(q.quota)}</td>` : dash('right')}
+                      ${q && q.quota > 0 ? `<td style="padding:9px 12px;text-align:right;font-family:monospace;color:#334155;white-space:nowrap;"><span style="font-weight:700;">${fmt(q.quota)}</span><br>${quotaPctInline(q.quotaGenNet, q.quota, 'Reached')}</td>` : dash('right')}
                       ${q && q.quotaDays > 0 ? `<td style="padding:9px 12px;text-align:right;font-family:monospace;color:#3b82f6;">${fmt(q.quotaGenNet)}</td>` : dash('right')}
-                      ${q ? quotaPctCell(q.quotaGenNet, q.quota) : dash('center')}
                     </tr>`;
                       })
                       .join('')}
@@ -6436,14 +6475,13 @@ export async function GET(request: Request) {
                       <td style="padding:10px 12px;text-align:center;font-weight:800;color:#94a3b8;">${paOrdersTotalY.toLocaleString()}</td>
                       <td style="padding:10px 12px;text-align:right;font-family:monospace;font-weight:900;color:#ddd6fe;background:#4c1d95;">${fmt(paSalesTotalY)}</td>
                       <td style="padding:10px 12px;text-align:center;font-weight:800;color:#94a3b8;">100%</td>
-                      <td style="padding:10px 12px;text-align:right;font-family:monospace;font-weight:800;color:#e2e8f0;">${paQuotaTotY.quota > 0 ? fmt(paQuotaTotY.quota) : '—'}</td>
+                      <td style="padding:10px 12px;text-align:right;font-family:monospace;font-weight:800;color:#e2e8f0;white-space:nowrap;">${paQuotaTotY.quota > 0 ? `${fmt(paQuotaTotY.quota)}<br><span style="font-size:10px;font-weight:600;color:#94a3b8;">Reached</span> ${quotaPctTotal(paQuotaTotY.quotaGenNet, paQuotaTotY.quota)}` : '—'}</td>
                       <td style="padding:10px 12px;text-align:right;font-family:monospace;font-weight:800;color:#93c5fd;">${paQuotaTotY.quotaDays > 0 ? fmt(paQuotaTotY.quotaGenNet) : '—'}</td>
-                      <td style="padding:10px 12px;text-align:center;font-weight:800;">${quotaPctTotal(paQuotaTotY.quotaGenNet, paQuotaTotY.quota)}</td>
                     </tr>
                   </tbody>
                 </table>
               </div>
-              <p style="margin:8px 2px 0 2px;color:#94a3b8;font-size:10px;line-height:1.5;">Top Branch is ranked by Actual Sales (Generic + Branded − Discount from the daily reports). Top PA adds up every order a PA created across <strong>all</strong> drugstore branches this year (order totals), so covering shifts at another branch still counts — branches are listed biggest first. PA totals come from the orders themselves, so they can differ a little from the daily-report figures above. <strong>Quota</strong> uses the same rules as the Monthly shift table: a PA worked a day at a branch if they created 2+ orders there that day; that day's quota is the branch's daily generic quota (on multi-shift branches with 2 PAs that day: AM 40% / PM 60%; 3+ PAs that day has no split, so no quota — shown as "w/o quota"). <strong>Yearly Quota</strong> = the sum of the quotas for the days they actually worked, since the POS started this year. % of Quota compares their generic net (generic − discount) on those days. <strong>Days Worked</strong> = days they created 2+ orders at a drugstore branch. <strong>Days Hit Quota</strong> = days their generic net reached that day's quota, out of the days they worked that had a quota (bar = hit rate: green 75%+, amber 50%+, red below). Each branch's current daily quota is used for every day.</p>
+              <p style="margin:8px 2px 0 2px;color:#94a3b8;font-size:10px;line-height:1.5;">Top Branch is ranked by Actual Sales (Generic + Branded − Discount from the daily reports). <strong>Top PA ranking</strong> (the trophy goes to #1): PAs with ${RANK_MIN_QUOTA_DAYS}+ quota days first, by highest hit rate; PAs under ${RANK_MIN_QUOTA_DAYS} days next, by most days hit; then by sales. Total Sales adds up every order a PA created across <strong>all</strong> drugstore branches this year (order totals), so covering shifts at another branch still counts — branches are listed biggest first. PA totals come from the orders themselves, so they can differ a little from the daily-report figures above. <strong>Quota</strong> uses the same rules as the Monthly shift table: a PA worked a day at a branch if they created 2+ orders there that day; that day's quota is the branch's daily generic quota (on multi-shift branches with 2 PAs that day: AM 40% / PM 60%; 3+ PAs that day has no split, so no quota — shown as "w/o quota"). <strong>Yearly Quota</strong> = the sum of the quotas for the days they actually worked, since the POS started this year. "Reached" under the quota = their generic net (generic − discount) on those days vs the yearly quota. <strong>Days Worked</strong> = days they created 2+ orders at a drugstore branch. <strong>Days Hit Quota</strong> = days their generic net reached that day's quota, out of the days they worked that had a quota (bar = hit rate: green 75%+, amber 50%+, red below). Each branch's current daily quota is used for every day.</p>
               ` : ''}
               ` : ''}
 
