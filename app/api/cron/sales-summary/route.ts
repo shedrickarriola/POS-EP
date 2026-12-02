@@ -151,7 +151,7 @@ export async function GET(request: Request) {
     });
 
     // 4. MESSAGE LOOP (Telegram only — skip for email-only types)
-    if (type !== 'DAILY_EMAIL' && type !== 'WEEKLY_EMAIL' && type !== 'MONTHLY_EMAIL' && type !== 'DRUGSTORE_EMAIL' && type !== 'DRUGSTORE_EMAIL_WEEKLY') {
+    if (type !== 'DAILY_EMAIL' && type !== 'WEEKLY_EMAIL' && type !== 'MONTHLY_EMAIL' && type !== 'DRUGSTORE_EMAIL' && type !== 'DRUGSTORE_EMAIL_WEEKLY' && type !== 'YEARLY_EMAIL') {
     for (const group of Object.values(orgGroups) as any[]) {
       let message = '';
       if (type === 'STOCK_ADVISORY') {
@@ -5582,6 +5582,692 @@ export async function GET(request: Request) {
         success: true,
         message: `Monthly email reports sent for ${monthLabel}`,
       });
+    }
+
+    // ==================== YEARLY EMAIL (6AM JAN 1 PHT) - ALL BRANCHES ====================
+    // One email per org, three sections:
+    //   1. All Branches Performance — every office + drugstore branch's year in one table, down to net income
+    //   2. Office Awards — Top Agent (by collections, sales shown too) + Top 10 Clients per Agent
+    //   3. Drugstore Awards — drugstore branches taken as a whole: combined totals, Top Branch, Top PA
+    // Default = the full PREVIOUS calendar year (cron fires Jan 1). ?year=YYYY reruns any past year;
+    // asking for the current year gives year-to-date (up to today).
+    if (type === 'YEARLY_EMAIL') {
+      console.log('📧 Starting Yearly Report - All Branches');
+
+      const currentYearY = Number(String(todayPHT).slice(0, 4));
+      const yearParam = searchParams.get('year');
+      let reportYear = currentYearY - 1;
+      if (yearParam && /^\d{4}$/.test(yearParam) && Number(yearParam) <= currentYearY) {
+        reportYear = Number(yearParam);
+      }
+      const isYearToDate = reportYear === currentYearY;
+      const yearStart = `${reportYear}-01-01`;
+      const yearEnd = isYearToDate ? String(todayPHT) : `${reportYear}-12-31`;
+      const yearLabel = isYearToDate ? `${reportYear} (Year to Date)` : `${reportYear}`;
+
+      const fmt = (n: number) => `₱${n.toLocaleString('en-PH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+      const pctOf = (part: number, whole: number) => (whole > 0 ? `${((part / whole) * 100).toFixed(1)}%` : '—');
+      const medal = (i: number) => (i === 0 ? '🥇' : i === 1 ? '🥈' : i === 2 ? '🥉' : `#${i + 1}`);
+
+      // Supabase returns at most 1,000 rows per request, and a year of orders/payments is far more
+      // than that — so every yearly query pages through with .range() until a short page comes back.
+      // Ordered by id so pages never overlap or skip rows. A failed page THROWS (→ 500 from the outer
+      // catch) instead of sending an email whose totals would be silently short.
+      const fetchAllRows = async (label: string, build: (from: number, to: number) => any): Promise<any[]> => {
+        const PAGE = 1000;
+        const rows: any[] = [];
+        for (let from = 0; ; from += PAGE) {
+          const { data, error } = await build(from, from + PAGE - 1);
+          if (error) {
+            console.error(`❌ Yearly fetch failed (${label}):`, error);
+            throw new Error(`Yearly report: ${label} query failed — ${error.message}`);
+          }
+          rows.push(...(data || []));
+          if (!data || data.length < PAGE) break;
+        }
+        return rows;
+      };
+
+      // Office accounts (internal "Others" clients) — excluded from office Actual Sales, agent sales,
+      // collections and client rankings, same as the Weekly/Monthly office reports.
+      const { data: officeAccountRowsY } = await supabaseAdmin
+        .from('clients')
+        .select('client_name')
+        .eq('is_office_account', true);
+      const officeAccountSetY = new Set<string>((officeAccountRowsY || []).map((c: any) => c.client_name));
+
+      const { data: orgsY } = await supabaseAdmin
+        .from('organizations')
+        .select('id, name, owner_email')
+        .not('owner_email', 'is', null);
+
+      for (const org of orgsY || []) {
+        const emailList: string[] = String(org.owner_email || '')
+          .split(',')
+          .map((e: string) => e.trim())
+          .filter((e: string) => e.includes('@'));
+        if (emailList.length === 0) continue;
+
+        const { data: branchesRawY } = await supabaseAdmin
+          .from('branches')
+          .select('*')
+          .eq('org_id', org.id);
+        const liveBranchesY = (branchesRawY || []).filter((b: any) => b.test_env !== true);
+        const byName = (a: any, b: any) => String(a.branch_name || '').localeCompare(String(b.branch_name || ''));
+        const officeBranchesY = liveBranchesY.filter((b: any) => b.is_office_use === true).sort(byName);
+        const drugstoreBranchesY = liveBranchesY.filter((b: any) => b.is_office_use === false).sort(byName);
+        if (officeBranchesY.length === 0 && drugstoreBranchesY.length === 0) {
+          console.log(`⏭️ ${org.name} has no branches, skipping yearly email`);
+          continue;
+        }
+
+        const officeIdsY = officeBranchesY.map((b: any) => b.id);
+        const drugIdsY = drugstoreBranchesY.map((b: any) => b.id);
+        const allIdsY = [...officeIdsY, ...drugIdsY];
+        const officeIdSetY = new Set(officeIdsY);
+        const drugIdSetY = new Set(drugIdsY);
+
+        // ── One batched (paged) fetch per table for the whole org, instead of per branch ──
+        const [reportsY, ordersY, posY, expensesY, paymentsY] = await Promise.all([
+          fetchAllRows('daily_reports', (from, to) =>
+            supabaseAdmin
+              .from('daily_reports')
+              .select('id, branch_id, report_date, generic_sales, branded_sales, discount_total, expenses')
+              .in('branch_id', allIdsY)
+              .gte('report_date', yearStart)
+              .lte('report_date', yearEnd)
+              .order('id', { ascending: true })
+              .range(from, to)
+          ),
+          fetchAllRows('orders', (from, to) =>
+            supabaseAdmin
+              .from('orders')
+              .select('id, branch_id, created_date_pht, total_amount, generic_amt, branded_amt, discount_total, client_name, agent, created_by, status, remaining_balance')
+              .in('branch_id', allIdsY)
+              .gte('created_date_pht', yearStart)
+              .lte('created_date_pht', yearEnd)
+              .order('id', { ascending: true })
+              .range(from, to)
+          ),
+          fetchAllRows('purchase_orders', (from, to) =>
+            supabaseAdmin
+              .from('purchase_orders')
+              .select('id, branch_id, generic_amt, branded_amt, total_amount')
+              .in('branch_id', allIdsY)
+              .gte('created_date_pht', yearStart)
+              .lte('created_date_pht', yearEnd)
+              .order('id', { ascending: true })
+              .range(from, to)
+          ),
+          // Office branches keep expenses in daily_expenses (drugstores use daily_reports.expenses)
+          officeIdsY.length > 0
+            ? fetchAllRows('daily_expenses', (from, to) =>
+                supabaseAdmin
+                  .from('daily_expenses')
+                  .select('id, branch_id, amount')
+                  .in('branch_id', officeIdsY)
+                  .gte('report_date', yearStart)
+                  .lte('report_date', yearEnd)
+                  .order('id', { ascending: true })
+                  .range(from, to)
+              )
+            : Promise.resolve([] as any[]),
+          // Collections — office only (Top Agent + client "paid" figures)
+          officeIdsY.length > 0
+            ? fetchAllRows('daily_payments', (from, to) =>
+                supabaseAdmin
+                  .from('daily_payments')
+                  .select(`id, branch_id, amount, payment_method, report_date, cheque_date, customer_name,
+                    orders ( client_name, agent, generic_amt, branded_amt, discount_total )`)
+                  .in('branch_id', officeIdsY)
+                  .gte('report_date', yearStart)
+                  .lte('report_date', yearEnd)
+                  .order('id', { ascending: true })
+                  .range(from, to)
+              )
+            : Promise.resolve([] as any[]),
+        ]);
+
+        // ════════════════════════════════════
+        // SECTION 1 — ALL BRANCHES PERFORMANCE
+        // ════════════════════════════════════
+        type YearBranchRow = {
+          branch: any;
+          gen: number; brd: number; disc: number; others: number;
+          actualSales: number; expenses: number;
+          poGen: number; poBrd: number; poTotal: number;
+          netIncome: number;
+        };
+        const buildBranchRow = (b: any, isOffice: boolean): YearBranchRow => {
+          const reps = reportsY.filter((r: any) => r.branch_id === b.id);
+          const gen = reps.reduce((s: number, r: any) => s + Number(r.generic_sales || 0), 0);
+          const brd = reps.reduce((s: number, r: any) => s + Number(r.branded_sales || 0), 0);
+          const disc = reps.reduce((s: number, r: any) => s + Number(r.discount_total || 0), 0);
+          // Office only: office-account ("Others") orders come off Actual Sales, same as Weekly/Monthly
+          const others = isOffice
+            ? ordersY
+                .filter((o: any) => o.branch_id === b.id && officeAccountSetY.has(o.client_name))
+                .reduce((s: number, o: any) => s + Number(o.total_amount || 0), 0)
+            : 0;
+          const actualSales = gen + brd - disc - others;
+          const expenses = isOffice
+            ? expensesY.filter((e: any) => e.branch_id === b.id).reduce((s: number, e: any) => s + Number(e.amount || 0), 0)
+            : reps.reduce((s: number, r: any) => s + Number(r.expenses || 0), 0);
+          const pos = posY.filter((p: any) => p.branch_id === b.id);
+          const poGen = pos.reduce((s: number, p: any) => s + Number(p.generic_amt || 0), 0);
+          const poBrd = pos.reduce((s: number, p: any) => s + Number(p.branded_amt || 0), 0);
+          const poTotal = pos.reduce((s: number, p: any) => s + Number(p.total_amount || 0), 0);
+          // Net Income = Actual Sales − Expenses − all Purchase Orders (PO total_amount, same as the
+          // weekly/monthly "Net Position"). Cash basis: stock bought this year, not cost of goods sold.
+          const netIncome = actualSales - expenses - poTotal;
+          return { branch: b, gen, brd, disc, others, actualSales, expenses, poGen, poBrd, poTotal, netIncome };
+        };
+        const officeRowsY = officeBranchesY.map((b: any) => buildBranchRow(b, true));
+        const drugRowsY = drugstoreBranchesY.map((b: any) => buildBranchRow(b, false));
+
+        const sumRows = (rows: YearBranchRow[]) => ({
+          gen: rows.reduce((s, r) => s + r.gen, 0),
+          brd: rows.reduce((s, r) => s + r.brd, 0),
+          disc: rows.reduce((s, r) => s + r.disc, 0),
+          others: rows.reduce((s, r) => s + r.others, 0),
+          actualSales: rows.reduce((s, r) => s + r.actualSales, 0),
+          expenses: rows.reduce((s, r) => s + r.expenses, 0),
+          poGen: rows.reduce((s, r) => s + r.poGen, 0),
+          poBrd: rows.reduce((s, r) => s + r.poBrd, 0),
+          poTotal: rows.reduce((s, r) => s + r.poTotal, 0),
+          netIncome: rows.reduce((s, r) => s + r.netIncome, 0),
+        });
+        const officeTotY = sumRows(officeRowsY);
+        const drugTotY = sumRows(drugRowsY);
+        const grandTotY = sumRows([...officeRowsY, ...drugRowsY]);
+        // PO total_amount that isn't split into generic/branded (so the PO columns don't add up to it)
+        const poUnsplit = grandTotY.poTotal - grandTotY.poGen - grandTotY.poBrd;
+
+        // ════════════════════════════════════
+        // SECTION 2 — OFFICE AWARDS
+        // ════════════════════════════════════
+        // Same collection rules as the Weekly/Monthly Agent Quota Checker: only the generic-net share
+        // of each payment counts (payment × (generic − discount) ÷ SO net; branded never counts; no
+        // linked SO = doesn't count). CASH, ONLINE and DATED cheques count; post-dated cheques don't.
+        // Office accounts excluded. Sales = this year's SOs (orders.total_amount), office accounts excluded.
+        const isPdcY = (p: any) =>
+          (p.payment_method || '').toUpperCase() === 'CHEQUE' && !!p.cheque_date && String(p.cheque_date).slice(0, 10) > p.report_date;
+        const payClientY = (p: any) => (p.orders as any)?.client_name || p.customer_name || 'WALK-IN';
+        const payAgentKeyY = (p: any) => ((p.orders as any)?.agent || 'MAIN OFFICE').trim().toUpperCase();
+        const genNetShareY = (p: any) => {
+          const ord = p.orders as any;
+          const oGen = Number(ord?.generic_amt || 0);
+          const oBrd = Number(ord?.branded_amt || 0);
+          const oDisc = Number(ord?.discount_total || 0);
+          const oNet = oGen + oBrd - oDisc;
+          return ord && oNet > 0 ? Number(p.amount || 0) * ((oGen - oDisc) / oNet) : 0;
+        };
+
+        type AgentYear = {
+          name: string; collGenNet: number; collected: number; pdc: number;
+          sales: number; soCount: number;
+          clients: Map<string, { sales: number; soCount: number; paid: number; owed: number }>;
+        };
+        const agentMapY = new Map<string, AgentYear>();
+        const getAgentY = (key: string, display: string) => {
+          if (!agentMapY.has(key))
+            agentMapY.set(key, { name: display, collGenNet: 0, collected: 0, pdc: 0, sales: 0, soCount: 0, clients: new Map() });
+          return agentMapY.get(key)!;
+        };
+        const getClientY = (a: AgentYear, client: string) => {
+          if (!a.clients.has(client)) a.clients.set(client, { sales: 0, soCount: 0, paid: 0, owed: 0 });
+          return a.clients.get(client)!;
+        };
+
+        // Sales side
+        ordersY
+          .filter((o: any) => officeIdSetY.has(o.branch_id) && !officeAccountSetY.has(o.client_name))
+          .forEach((o: any) => {
+            const display = (o.agent || 'MAIN OFFICE').trim();
+            const a = getAgentY(display.toUpperCase(), display);
+            const amt = Number(o.total_amount || 0);
+            a.sales += amt;
+            a.soCount += 1;
+            const c = getClientY(a, o.client_name || 'WALK-IN');
+            c.sales += amt;
+            c.soCount += 1;
+            // Still owed on this year's SOs, as of today (same basis as the Monthly Receivables table)
+            if (o.status !== 'completed' && Number(o.remaining_balance || 0) > 0) c.owed += Number(o.remaining_balance || 0);
+          });
+
+        // Collections side
+        paymentsY
+          .filter((p: any) => !officeAccountSetY.has(payClientY(p)))
+          .forEach((p: any) => {
+            const key = payAgentKeyY(p);
+            const a = getAgentY(key, ((p.orders as any)?.agent || 'MAIN OFFICE').trim());
+            const amt = Number(p.amount || 0);
+            if (isPdcY(p)) {
+              a.pdc += amt;
+              return;
+            }
+            a.collected += amt;
+            const method = (p.payment_method || 'CASH').toUpperCase();
+            if (method === 'CASH' || method === 'ONLINE' || method === 'CHEQUE') a.collGenNet += genNetShareY(p);
+            getClientY(a, payClientY(p)).paid += amt;
+          });
+
+        // MAIN OFFICE = SOs/payments with no agent on file — listed, but not eligible for an award
+        const isHouseKey = (k: string) => k === 'MAIN OFFICE';
+        const agentRowsY = Array.from(agentMapY.entries())
+          .filter(([, a]) => a.collGenNet !== 0 || a.collected !== 0 || a.sales !== 0 || a.pdc !== 0)
+          .sort(([ka, a], [kb, b]) => Number(isHouseKey(ka)) - Number(isHouseKey(kb)) || b.collGenNet - a.collGenNet);
+        const rankedAgentsY = agentRowsY.filter(([k]) => !isHouseKey(k));
+        const topAgentY = rankedAgentsY[0]?.[1];
+        const agentTotY = {
+          collGenNet: agentRowsY.reduce((s, [, a]) => s + a.collGenNet, 0),
+          collected: agentRowsY.reduce((s, [, a]) => s + a.collected, 0),
+          pdc: agentRowsY.reduce((s, [, a]) => s + a.pdc, 0),
+          sales: agentRowsY.reduce((s, [, a]) => s + a.sales, 0),
+          soCount: agentRowsY.reduce((s, [, a]) => s + a.soCount, 0),
+        };
+
+        // Top 10 clients per agent, ranked by sales (agents in the same order as the Top Agent table)
+        const agentClientGroupsY = agentRowsY
+          .map(([key, a]) => {
+            const all = Array.from(a.clients.entries())
+              .map(([client, v]) => ({ client, ...v }))
+              .filter((c) => c.sales > 0)
+              .sort((x, y) => y.sales - x.sales);
+            const top = all.slice(0, 10);
+            return {
+              key, name: a.name, isHouse: isHouseKey(key),
+              top,
+              allCount: all.length,
+              allSales: all.reduce((s, c) => s + c.sales, 0),
+              topSales: top.reduce((s, c) => s + c.sales, 0),
+              topPaid: top.reduce((s, c) => s + c.paid, 0),
+              topOwed: top.reduce((s, c) => s + c.owed, 0),
+              topSoCount: top.reduce((s, c) => s + c.soCount, 0),
+            };
+          })
+          .filter((g) => g.top.length > 0);
+
+        // ════════════════════════════════════
+        // SECTION 3 — DRUGSTORE AWARDS (as a whole)
+        // ════════════════════════════════════
+        const topBranchesY = [...drugRowsY].sort((a, b) => b.actualSales - a.actualSales);
+
+        // Top PA — orders across EVERY drugstore branch, grouped by who created them (same
+        // created_by → profiles.email → full_name lookup as the Monthly PA table), so a PA who
+        // covered several branches gets credit for all of them combined.
+        const drugOrdersY = ordersY.filter((o: any) => drugIdSetY.has(o.branch_id));
+        const paEmailsY = [...new Set(drugOrdersY.map((o: any) => o.created_by).filter(Boolean))] as string[];
+        const paNameMapY = new Map<string, string>();
+        for (let i = 0; i < paEmailsY.length; i += 200) {
+          const { data: paProfilesY } = await supabaseAdmin
+            .from('profiles')
+            .select('email, full_name')
+            .in('email', paEmailsY.slice(i, i + 200));
+          (paProfilesY || []).forEach((p: any) => {
+            if (p.email && p.full_name) paNameMapY.set(p.email, p.full_name.trim());
+          });
+        }
+        const branchNameByIdY = new Map<string, string>(drugstoreBranchesY.map((b: any) => [b.id, b.branch_name]));
+        const paMapY = new Map<string, { name: string; sales: number; orders: number; branches: Map<string, number> }>();
+        drugOrdersY.forEach((o: any) => {
+          const key = o.created_by || 'UNASSIGNED';
+          const name = paNameMapY.get(o.created_by) || o.created_by || 'UNASSIGNED';
+          if (!paMapY.has(key)) paMapY.set(key, { name, sales: 0, orders: 0, branches: new Map() });
+          const pa = paMapY.get(key)!;
+          const amt = Number(o.total_amount || 0);
+          pa.sales += amt;
+          pa.orders += 1;
+          const bn = branchNameByIdY.get(o.branch_id) || '—';
+          pa.branches.set(bn, (pa.branches.get(bn) || 0) + amt);
+        });
+        const paRowsY = Array.from(paMapY.entries())
+          .sort(([ka, a], [kb, b]) => Number(ka === 'UNASSIGNED') - Number(kb === 'UNASSIGNED') || b.sales - a.sales);
+        const topPaY = paRowsY.find(([k]) => k !== 'UNASSIGNED')?.[1];
+        const paSalesTotalY = paRowsY.reduce((s, [, p]) => s + p.sales, 0);
+        const paOrdersTotalY = paRowsY.reduce((s, [, p]) => s + p.orders, 0);
+
+        // ════════════════════════════════════
+        // BUILD EMAIL HTML
+        // ════════════════════════════════════
+        const th = (label: string, align: 'left' | 'right' | 'center' = 'left', extra = '') =>
+          `<th style="padding:10px 12px;font-size:10px;font-weight:700;letter-spacing:1px;text-transform:uppercase;text-align:${align};${extra}">${label}</th>`;
+        const sectionTitle = (title: string, color: string) =>
+          `<div style="display:flex;align-items:center;gap:8px;margin-bottom:14px;"><div style="width:4px;height:20px;background:${color};border-radius:2px;"></div><span style="font-size:11px;font-weight:800;letter-spacing:3px;color:#64748b;text-transform:uppercase;">${title}</span></div>`;
+        const bigHeader = (title: string, sub: string, color: string) =>
+          `<div style="margin:36px 0 18px 0;padding:14px 18px;border-radius:10px;background:${color};"><div style="color:#ffffff;font-size:16px;font-weight:900;letter-spacing:2px;text-transform:uppercase;">${title}</div><div style="color:rgba(255,255,255,0.75);font-size:11px;margin-top:2px;">${sub}</div></div>`;
+        const card = (label: string, value: string, sub: string, bg: string, border: string, color: string) =>
+          `<div style="flex:1;min-width:140px;background:${bg};border:2px solid ${border};border-radius:10px;padding:16px;text-align:center;"><div style="font-size:10px;font-weight:700;color:${color};letter-spacing:2px;text-transform:uppercase;margin-bottom:6px;">${label}</div><div style="font-size:20px;font-weight:900;color:${color};font-family:monospace;">${value}</div><div style="font-size:10px;color:#64748b;margin-top:4px;">${sub}</div></div>`;
+        const netColor = (n: number) => (n >= 0 ? '#16a34a' : '#dc2626');
+        const trophy = (label: string, name: string, line: string) =>
+          `<div style="background:linear-gradient(135deg,#fef9c3,#fde68a);border:2px solid #facc15;border-radius:12px;padding:18px 20px;margin-bottom:14px;text-align:center;"><div style="color:#854d0e;font-size:11px;font-weight:800;letter-spacing:3px;text-transform:uppercase;">🏆 ${label}</div><div style="color:#422006;font-size:24px;font-weight:900;margin:6px 0 4px 0;">${name}</div><div style="color:#a16207;font-size:12px;">${line}</div></div>`;
+
+        // Section 1 rows
+        const perfCells = (d: { gen: number; brd: number; disc: number; actualSales: number; expenses: number; poGen: number; poBrd: number; netIncome: number }, bold: boolean) => `
+                      <td style="padding:9px 12px;text-align:right;font-family:monospace;color:#3b82f6;${bold ? 'font-weight:800;' : ''}">${fmt(d.gen)}</td>
+                      <td style="padding:9px 12px;text-align:right;font-family:monospace;color:#9333ea;${bold ? 'font-weight:800;' : ''}">${fmt(d.brd)}</td>
+                      <td style="padding:9px 12px;text-align:right;font-family:monospace;color:#e11d48;${bold ? 'font-weight:800;' : ''}">${d.disc > 0 ? '- ' + fmt(d.disc) : '—'}</td>
+                      <td style="padding:9px 12px;text-align:right;font-family:monospace;font-weight:800;color:#111827;">${fmt(d.actualSales)}</td>
+                      <td style="padding:9px 12px;text-align:right;font-family:monospace;color:#dc2626;${bold ? 'font-weight:800;' : ''}">${d.expenses > 0 ? '- ' + fmt(d.expenses) : '—'}</td>
+                      <td style="padding:9px 12px;text-align:right;font-family:monospace;color:#3b82f6;${bold ? 'font-weight:800;' : ''}">${d.poGen > 0 ? '- ' + fmt(d.poGen) : '—'}</td>
+                      <td style="padding:9px 12px;text-align:right;font-family:monospace;color:#9333ea;${bold ? 'font-weight:800;' : ''}">${d.poBrd > 0 ? '- ' + fmt(d.poBrd) : '—'}</td>
+                      <td style="padding:9px 12px;text-align:right;font-family:monospace;font-weight:900;color:${netColor(d.netIncome)};background:${d.netIncome >= 0 ? '#f0fdf4' : '#fef2f2'};">${fmt(d.netIncome)}</td>`;
+        const perfBranchRows = (rows: YearBranchRow[]) =>
+          rows
+            .map(
+              (d, i) => `
+                    <tr style="background:${i % 2 === 0 ? '#ffffff' : '#f8fafc'};border-bottom:1px solid #f1f5f9;">
+                      <td style="padding:9px 12px;font-weight:700;color:#1e293b;">${d.branch.branch_name}</td>${perfCells(d, false)}
+                    </tr>`
+            )
+            .join('');
+        const perfGroupHeader = (label: string) =>
+          `<tr style="background:#e2e8f0;"><td colspan="9" style="padding:8px 12px;font-weight:900;color:#334155;font-size:11px;letter-spacing:2px;text-transform:uppercase;">${label}</td></tr>`;
+        const perfSubtotal = (label: string, t: ReturnType<typeof sumRows>) =>
+          `<tr style="background:#f1f5f9;border-top:2px solid #cbd5e1;border-bottom:2px solid #cbd5e1;"><td style="padding:9px 12px;font-weight:900;color:#334155;font-size:11px;text-transform:uppercase;letter-spacing:1px;">${label}</td>${perfCells(t, true)}</tr>`;
+
+        let html = `
+          <!DOCTYPE html>
+          <html lang="en">
+          <head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
+          <body style="margin:0;padding:0;background:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-serif;">
+          <div style="max-width:1100px;margin:24px auto;background:#ffffff;border-radius:12px;overflow:hidden;box-shadow:0 4px 24px rgba(0,0,0,0.10);">
+
+            <!-- HEADER -->
+            <div style="background:linear-gradient(135deg,#0f172a 0%,#1e293b 60%,#713f12 100%);padding:36px 32px 28px 32px;text-align:center;">
+              <div style="display:inline-block;background:rgba(255,255,255,0.08);border:1px solid rgba(255,255,255,0.15);border-radius:8px;padding:6px 18px;margin-bottom:16px;">
+                <span style="color:#fde68a;font-size:11px;font-weight:700;letter-spacing:3px;text-transform:uppercase;">🏆 YEARLY REPORT ${yearLabel}</span>
+              </div>
+              <h1 style="margin:0 0 6px 0;color:#ffffff;font-size:26px;font-weight:800;">${org.name.toUpperCase()}</h1>
+              <p style="margin:0;color:#94a3b8;font-size:14px;">${yearStart} — ${yearEnd}</p>
+            </div>
+
+            <div style="padding:28px 32px;">
+
+              <!-- ══════ SECTION 1: ALL BRANCHES PERFORMANCE ══════ -->
+              ${sectionTitle(`All Branches Performance — ${yearLabel}`, '#10b981')}
+              <div style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:16px;">
+                ${card('💰 Actual Sales', fmt(grandTotY.actualSales), 'Generic + Branded − Discount', '#f0fdf4', '#86efac', '#14532d')}
+                ${card('🧾 Expenses', fmt(grandTotY.expenses), 'All branches', '#fef2f2', '#fca5a5', '#991b1b')}
+                ${card('📦 Purchase Orders', fmt(grandTotY.poTotal), 'Stock bought this year', '#fff7ed', '#fdba74', '#9a3412')}
+                ${card('📊 Net Income', fmt(grandTotY.netIncome), 'Sales − Expenses − POs', grandTotY.netIncome >= 0 ? '#f0fdf4' : '#fef2f2', grandTotY.netIncome >= 0 ? '#10b981' : '#ef4444', grandTotY.netIncome >= 0 ? '#14532d' : '#991b1b')}
+              </div>
+              <div style="overflow-x:auto;border-radius:10px;border:1px solid #e2e8f0;margin-bottom:8px;">
+                <table style="width:100%;border-collapse:collapse;font-size:12px;min-width:980px;white-space:nowrap;">
+                  <thead>
+                    <tr style="background:#1e293b;color:#94a3b8;text-align:left;">
+                      ${th('Branch')}
+                      ${th('Generic', 'right')}
+                      ${th('Branded', 'right')}
+                      ${th('Discount', 'right')}
+                      ${th('Actual Sales', 'right')}
+                      ${th('Expenses', 'right')}
+                      ${th('PO Generic', 'right')}
+                      ${th('PO Branded', 'right')}
+                      ${th('Net Income', 'right', 'background:#064e3b;color:#34d399;')}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${officeRowsY.length > 0 ? perfGroupHeader('🏢 Office') + perfBranchRows(officeRowsY) + perfSubtotal('Office Total', officeTotY) : ''}
+                    ${drugRowsY.length > 0 ? perfGroupHeader('💊 Drugstore') + perfBranchRows(drugRowsY) + perfSubtotal('Drugstore Total', drugTotY) : ''}
+                    <tr style="background:#1e293b;border-top:2px solid #475569;">
+                      <td style="padding:11px 12px;font-weight:900;color:#ffffff;font-size:11px;text-transform:uppercase;letter-spacing:1px;">GRAND TOTAL</td>
+                      <td style="padding:11px 12px;text-align:right;font-family:monospace;font-weight:800;color:#93c5fd;">${fmt(grandTotY.gen)}</td>
+                      <td style="padding:11px 12px;text-align:right;font-family:monospace;font-weight:800;color:#c4b5fd;">${fmt(grandTotY.brd)}</td>
+                      <td style="padding:11px 12px;text-align:right;font-family:monospace;font-weight:800;color:#fca5a5;">${grandTotY.disc > 0 ? '- ' + fmt(grandTotY.disc) : '—'}</td>
+                      <td style="padding:11px 12px;text-align:right;font-family:monospace;font-weight:900;color:#ffffff;">${fmt(grandTotY.actualSales)}</td>
+                      <td style="padding:11px 12px;text-align:right;font-family:monospace;font-weight:800;color:#fca5a5;">${grandTotY.expenses > 0 ? '- ' + fmt(grandTotY.expenses) : '—'}</td>
+                      <td style="padding:11px 12px;text-align:right;font-family:monospace;font-weight:800;color:#93c5fd;">${grandTotY.poGen > 0 ? '- ' + fmt(grandTotY.poGen) : '—'}</td>
+                      <td style="padding:11px 12px;text-align:right;font-family:monospace;font-weight:800;color:#c4b5fd;">${grandTotY.poBrd > 0 ? '- ' + fmt(grandTotY.poBrd) : '—'}</td>
+                      <td style="padding:11px 12px;text-align:right;font-family:monospace;font-weight:900;color:${grandTotY.netIncome >= 0 ? '#34d399' : '#fca5a5'};background:#064e3b;">${fmt(grandTotY.netIncome)}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <p style="margin:8px 2px 0 2px;color:#94a3b8;font-size:10px;line-height:1.5;">Generic / Branded / Discount = the year's daily reports. <strong>Actual Sales</strong> = Generic + Branded − Discount${officeTotY.others > 0 ? `; office branches also exclude office-account ("Others") orders — ${fmt(officeTotY.others)} this year` : ''}. Expenses: office branches from daily expenses, drugstores from the daily report's expenses. <strong>Net Income</strong> = Actual Sales − Expenses − Purchase Orders. It's cash-basis: POs are stock <em>bought</em> this year, not the cost of what was sold, so a year of heavy restocking reads lower than the true margin.${Math.abs(poUnsplit) >= 0.01 ? ` ${fmt(poUnsplit)} of PO totals isn't split into generic/branded, so the two PO columns add up to less than what Net Income subtracts.` : ''}</p>
+
+              ${officeBranchesY.length > 0 ? `
+              <!-- ══════ SECTION 2: OFFICE AWARDS ══════ -->
+              ${bigHeader('🏢 Office Awards', `${officeBranchesY.map((b: any) => b.branch_name).join(', ')} • ${yearLabel}`, '#0f4c75')}
+
+              ${sectionTitle('Top Agent — by Collections', '#0d9488')}
+              ${topAgentY
+                ? trophy(`Top Agent of ${yearLabel}`, topAgentY.name, `${fmt(topAgentY.collGenNet)} collected (generic net) • ${fmt(topAgentY.sales)} sales`)
+                : '<p style="color:#94a3b8;font-style:italic;font-size:12px;">No agent collections recorded this year.</p>'}
+              ${agentRowsY.length > 0 ? `
+              <div style="overflow-x:auto;border-radius:10px;border:1px solid #99f6e4;margin-bottom:8px;">
+                <table style="width:100%;border-collapse:collapse;font-size:12px;min-width:760px;">
+                  <thead>
+                    <tr style="background:#1e293b;color:#94a3b8;text-align:left;">
+                      ${th('Rank', 'center')}
+                      ${th('Agent')}
+                      ${th('Collected<br><span style="font-size:8px;text-transform:none;letter-spacing:0;">generic net · ranking basis</span>', 'right', 'background:#134e4a;color:#5eead4;')}
+                      ${th('Total Collected', 'right')}
+                      ${th('PDC<br><span style="font-size:8px;text-transform:none;letter-spacing:0;">not included</span>', 'right')}
+                      ${th('Sales', 'right')}
+                      ${th('# SOs', 'center')}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${agentRowsY
+                      .map(([key, a], i) => {
+                        const rank = isHouseKey(key) ? '—' : medal(i);
+                        const rowBg = i === 0 && !isHouseKey(key) ? '#fefce8' : i % 2 === 0 ? '#ffffff' : '#f8fafc';
+                        return `<tr style="background:${rowBg};border-bottom:1px solid #f1f5f9;">
+                      <td style="padding:9px 12px;text-align:center;font-size:14px;">${rank}</td>
+                      <td style="padding:9px 12px;font-weight:700;color:#111827;">${a.name}${isHouseKey(key) ? '<br><span style="font-weight:400;font-size:10px;color:#94a3b8;">no agent on SO — not ranked</span>' : ''}</td>
+                      <td style="padding:9px 12px;text-align:right;font-family:monospace;font-weight:900;color:#0f766e;background:#f0fdfa;">${fmt(a.collGenNet)}</td>
+                      <td style="padding:9px 12px;text-align:right;font-family:monospace;color:#334155;">${fmt(a.collected)}</td>
+                      <td style="padding:9px 12px;text-align:right;font-family:monospace;color:#d97706;">${a.pdc > 0 ? fmt(a.pdc) : '—'}</td>
+                      <td style="padding:9px 12px;text-align:right;font-family:monospace;font-weight:700;color:#7c3aed;">${fmt(a.sales)}</td>
+                      <td style="padding:9px 12px;text-align:center;color:#64748b;">${a.soCount}</td>
+                    </tr>`;
+                      })
+                      .join('')}
+                    <tr style="background:#1e293b;">
+                      <td colspan="2" style="padding:10px 12px;font-weight:900;color:#fff;font-size:11px;text-transform:uppercase;letter-spacing:1px;">TOTAL</td>
+                      <td style="padding:10px 12px;text-align:right;font-family:monospace;font-weight:900;color:#5eead4;background:#134e4a;">${fmt(agentTotY.collGenNet)}</td>
+                      <td style="padding:10px 12px;text-align:right;font-family:monospace;font-weight:800;color:#e2e8f0;">${fmt(agentTotY.collected)}</td>
+                      <td style="padding:10px 12px;text-align:right;font-family:monospace;font-weight:800;color:#fbbf24;">${agentTotY.pdc > 0 ? fmt(agentTotY.pdc) : '—'}</td>
+                      <td style="padding:10px 12px;text-align:right;font-family:monospace;font-weight:800;color:#c4b5fd;">${fmt(agentTotY.sales)}</td>
+                      <td style="padding:10px 12px;text-align:center;font-weight:800;color:#94a3b8;">${agentTotY.soCount}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <p style="margin:8px 2px 24px 2px;color:#94a3b8;font-size:10px;line-height:1.5;">Ranked by <strong>Collected (generic net)</strong> — same rules as the Agent Quota Checker: only the generic − discount share of each payment counts (branded never counts; payments with no linked SO don't count). Cash, online and dated cheques count; post-dated cheques don't and are shown separately. Total Collected = everything collected this year except PDCs. Sales = this year's SOs. Office accounts excluded throughout.</p>
+              ` : ''}
+
+              ${sectionTitle('Top 10 Clients per Agent — by Sales', '#f59e0b')}
+              ${agentClientGroupsY.length > 0 ? `
+              <div style="overflow-x:auto;border-radius:10px;border:1px solid #fde68a;margin-bottom:8px;">
+                <table style="width:100%;border-collapse:collapse;font-size:12px;min-width:700px;">
+                  <thead>
+                    <tr style="background:#1e293b;color:#94a3b8;text-align:left;">
+                      ${th('#', 'center')}
+                      ${th('Client')}
+                      ${th('# SOs', 'center')}
+                      ${th('Sales', 'right')}
+                      ${th(`Paid in ${reportYear}`, 'right')}
+                      ${th('Still Owed', 'right')}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${agentClientGroupsY
+                      .map(
+                        (g) => `
+                    <tr style="background:#fef3c7;border-top:2px solid #f59e0b;">
+                      <td colspan="3" style="padding:9px 12px;font-weight:900;color:#92400e;font-size:12px;text-transform:uppercase;letter-spacing:1px;">👤 ${g.name}${g.isHouse ? ' <span style="font-weight:400;font-size:10px;text-transform:none;letter-spacing:0;color:#a16207;">(no agent on SO)</span>' : ''}</td>
+                      <td colspan="3" style="padding:9px 12px;text-align:right;font-size:11px;color:#a16207;">${g.allCount} client${g.allCount === 1 ? '' : 's'} • ${fmt(g.allSales)} total sales</td>
+                    </tr>
+                    ${g.top
+                      .map(
+                        (c, i) => `
+                    <tr style="background:${i % 2 === 0 ? '#ffffff' : '#fffbeb'};border-bottom:1px solid #fef3c7;">
+                      <td style="padding:8px 12px;text-align:center;color:#64748b;">${i + 1}</td>
+                      <td style="padding:8px 12px;font-weight:600;color:#111827;">${c.client}</td>
+                      <td style="padding:8px 12px;text-align:center;color:#64748b;">${c.soCount}</td>
+                      <td style="padding:8px 12px;text-align:right;font-family:monospace;font-weight:700;color:#7c3aed;">${fmt(c.sales)}</td>
+                      <td style="padding:8px 12px;text-align:right;font-family:monospace;color:#16a34a;">${c.paid > 0 ? fmt(c.paid) : '—'}</td>
+                      <td style="padding:8px 12px;text-align:right;font-family:monospace;font-weight:${c.owed > 0 ? '700' : '400'};color:${c.owed > 0 ? '#dc2626' : '#94a3b8'};">${c.owed > 0 ? fmt(c.owed) : '—'}</td>
+                    </tr>`
+                      )
+                      .join('')}
+                    <tr style="background:#fde68a;border-bottom:2px solid #f59e0b;">
+                      <td colspan="2" style="padding:8px 12px;font-weight:800;color:#78350f;font-size:10px;text-transform:uppercase;">Top ${g.top.length} total — ${pctOf(g.topSales, g.allSales)} of ${g.name}'s sales</td>
+                      <td style="padding:8px 12px;text-align:center;font-weight:700;color:#78350f;">${g.topSoCount}</td>
+                      <td style="padding:8px 12px;text-align:right;font-family:monospace;font-weight:900;color:#78350f;">${fmt(g.topSales)}</td>
+                      <td style="padding:8px 12px;text-align:right;font-family:monospace;font-weight:800;color:#78350f;">${fmt(g.topPaid)}</td>
+                      <td style="padding:8px 12px;text-align:right;font-family:monospace;font-weight:800;color:${g.topOwed > 0 ? '#b91c1c' : '#78350f'};">${g.topOwed > 0 ? fmt(g.topOwed) : '—'}</td>
+                    </tr>`
+                      )
+                      .join('')}
+                  </tbody>
+                </table>
+              </div>
+              <p style="margin:8px 2px 0 2px;color:#94a3b8;font-size:10px;line-height:1.5;">Each agent's 10 biggest clients by this year's sales (SOs created in ${reportYear}, office accounts excluded). The share of each agent's total sales that sits in those 10 shows how much depends on keeping them. <strong>Paid in ${reportYear}</strong> = payments collected this year from that client on that agent's SOs (can include payments on older SOs; PDCs excluded). <strong>Still Owed</strong> = remaining balance today on this year's SOs that aren't completed — red = chase, mostly paid = maintain.</p>
+              ` : '<p style="color:#94a3b8;font-style:italic;font-size:12px;">No client sales recorded this year.</p>'}
+              ` : ''}
+
+              ${drugstoreBranchesY.length > 0 ? `
+              <!-- ══════ SECTION 3: DRUGSTORE AWARDS ══════ -->
+              ${bigHeader('💊 Drugstore Awards', `All ${drugstoreBranchesY.length} drugstore branch${drugstoreBranchesY.length === 1 ? '' : 'es'} as a whole • ${yearLabel}`, '#065f46')}
+
+              ${sectionTitle('Drugstore Performance — Combined', '#6366f1')}
+              <div style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:24px;">
+                ${card('💊 Generic', fmt(drugTotY.gen), `Branded ${fmt(drugTotY.brd)}`, '#eff6ff', '#93c5fd', '#1e3a8a')}
+                ${card('💰 Actual Sales', fmt(drugTotY.actualSales), `Discount − ${fmt(drugTotY.disc)}`, '#f0fdf4', '#86efac', '#14532d')}
+                ${card('🧾 Expenses', fmt(drugTotY.expenses), 'All drugstores', '#fef2f2', '#fca5a5', '#991b1b')}
+                ${card('📦 Purchase Orders', fmt(drugTotY.poTotal), `Gen ${fmt(drugTotY.poGen)} • Brd ${fmt(drugTotY.poBrd)}`, '#fff7ed', '#fdba74', '#9a3412')}
+                ${card('📊 Net Income', fmt(drugTotY.netIncome), 'Sales − Expenses − POs', drugTotY.netIncome >= 0 ? '#f0fdf4' : '#fef2f2', drugTotY.netIncome >= 0 ? '#10b981' : '#ef4444', drugTotY.netIncome >= 0 ? '#14532d' : '#991b1b')}
+              </div>
+
+              ${sectionTitle('Top Branch — by Sales', '#10b981')}
+              ${topBranchesY[0] && topBranchesY[0].actualSales > 0
+                ? trophy(`Top Branch of ${yearLabel}`, topBranchesY[0].branch.branch_name, `${fmt(topBranchesY[0].actualSales)} sales • ${pctOf(topBranchesY[0].actualSales, drugTotY.actualSales)} of all drugstore sales`)
+                : ''}
+              <div style="overflow-x:auto;border-radius:10px;border:1px solid #bbf7d0;margin-bottom:24px;">
+                <table style="width:100%;border-collapse:collapse;font-size:12px;min-width:700px;">
+                  <thead>
+                    <tr style="background:#1e293b;color:#94a3b8;text-align:left;">
+                      ${th('Rank', 'center')}
+                      ${th('Branch')}
+                      ${th('Actual Sales', 'right', 'background:#064e3b;color:#34d399;')}
+                      ${th('% of Drugstore', 'center')}
+                      ${th('Expenses', 'right')}
+                      ${th('Purchase Orders', 'right')}
+                      ${th('Net Income', 'right')}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${topBranchesY
+                      .map((d, i) => {
+                        const share = drugTotY.actualSales > 0 ? (d.actualSales / drugTotY.actualSales) * 100 : 0;
+                        return `<tr style="background:${i === 0 ? '#fefce8' : i % 2 === 0 ? '#ffffff' : '#f8fafc'};border-bottom:1px solid #f1f5f9;">
+                      <td style="padding:9px 12px;text-align:center;font-size:14px;">${medal(i)}</td>
+                      <td style="padding:9px 12px;font-weight:700;color:#1e293b;">${d.branch.branch_name}</td>
+                      <td style="padding:9px 12px;text-align:right;font-family:monospace;font-weight:900;color:#16a34a;background:#f0fdf4;">${fmt(d.actualSales)}</td>
+                      <td style="padding:9px 12px;text-align:center;">
+                        <div style="display:flex;align-items:center;gap:6px;">
+                          <div style="flex:1;background:#dcfce7;border-radius:99px;height:6px;min-width:60px;"><div style="background:#16a34a;height:6px;border-radius:99px;width:${Math.min(Math.max(share, 0), 100)}%;"></div></div>
+                          <span style="font-weight:700;color:#16a34a;font-size:11px;white-space:nowrap;">${share.toFixed(1)}%</span>
+                        </div>
+                      </td>
+                      <td style="padding:9px 12px;text-align:right;font-family:monospace;color:#dc2626;">${d.expenses > 0 ? '- ' + fmt(d.expenses) : '—'}</td>
+                      <td style="padding:9px 12px;text-align:right;font-family:monospace;color:#ea580c;">${d.poTotal > 0 ? '- ' + fmt(d.poTotal) : '—'}</td>
+                      <td style="padding:9px 12px;text-align:right;font-family:monospace;font-weight:800;color:${netColor(d.netIncome)};">${fmt(d.netIncome)}</td>
+                    </tr>`;
+                      })
+                      .join('')}
+                    <tr style="background:#1e293b;">
+                      <td colspan="2" style="padding:10px 12px;font-weight:900;color:#fff;font-size:11px;text-transform:uppercase;letter-spacing:1px;">DRUGSTORE TOTAL</td>
+                      <td style="padding:10px 12px;text-align:right;font-family:monospace;font-weight:900;color:#34d399;background:#064e3b;">${fmt(drugTotY.actualSales)}</td>
+                      <td style="padding:10px 12px;text-align:center;font-weight:800;color:#94a3b8;">100%</td>
+                      <td style="padding:10px 12px;text-align:right;font-family:monospace;font-weight:800;color:#fca5a5;">${drugTotY.expenses > 0 ? '- ' + fmt(drugTotY.expenses) : '—'}</td>
+                      <td style="padding:10px 12px;text-align:right;font-family:monospace;font-weight:800;color:#fdba74;">${drugTotY.poTotal > 0 ? '- ' + fmt(drugTotY.poTotal) : '—'}</td>
+                      <td style="padding:10px 12px;text-align:right;font-family:monospace;font-weight:900;color:${drugTotY.netIncome >= 0 ? '#34d399' : '#fca5a5'};">${fmt(drugTotY.netIncome)}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+
+              ${sectionTitle('Top PA — Overall Sales, All Drugstore Branches', '#8b5cf6')}
+              ${topPaY
+                ? trophy(`Top PA of ${yearLabel}`, topPaY.name, `${fmt(topPaY.sales)} sales • ${topPaY.orders.toLocaleString()} orders • ${pctOf(topPaY.sales, paSalesTotalY)} of all drugstore orders`)
+                : '<p style="color:#94a3b8;font-style:italic;font-size:12px;">No drugstore orders recorded this year.</p>'}
+              ${paRowsY.length > 0 ? `
+              <div style="overflow-x:auto;border-radius:10px;border:1px solid #e9d5ff;margin-bottom:8px;">
+                <table style="width:100%;border-collapse:collapse;font-size:12px;min-width:700px;">
+                  <thead>
+                    <tr style="background:#1e293b;color:#94a3b8;text-align:left;">
+                      ${th('Rank', 'center')}
+                      ${th('Pharmacy Assistant')}
+                      ${th('Branches Worked')}
+                      ${th('# Orders', 'center')}
+                      ${th('Total Sales', 'right', 'background:#4c1d95;color:#ddd6fe;')}
+                      ${th('% of Drugstore', 'center')}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${paRowsY
+                      .map(([key, p], i) => {
+                        const unassigned = key === 'UNASSIGNED';
+                        const share = paSalesTotalY > 0 ? (p.sales / paSalesTotalY) * 100 : 0;
+                        const branchList = Array.from(p.branches.entries())
+                          .sort((a, b) => b[1] - a[1])
+                          .map(([bn]) => bn)
+                          .join(', ');
+                        return `<tr style="background:${i === 0 && !unassigned ? '#fefce8' : i % 2 === 0 ? '#faf5ff' : '#ffffff'};border-bottom:1px solid #e9d5ff;">
+                      <td style="padding:9px 12px;text-align:center;font-size:14px;">${unassigned ? '—' : medal(i)}</td>
+                      <td style="padding:9px 12px;font-weight:700;color:#111827;">${p.name}${unassigned ? '<br><span style="font-weight:400;font-size:10px;color:#94a3b8;">no creator on order — not ranked</span>' : ''}</td>
+                      <td style="padding:9px 12px;color:#64748b;font-size:11px;">${branchList}</td>
+                      <td style="padding:9px 12px;text-align:center;color:#64748b;">${p.orders.toLocaleString()}</td>
+                      <td style="padding:9px 12px;text-align:right;font-family:monospace;font-weight:800;color:#7c3aed;background:#faf5ff;">${fmt(p.sales)}</td>
+                      <td style="padding:9px 12px;text-align:center;">
+                        <div style="display:flex;align-items:center;gap:6px;">
+                          <div style="flex:1;background:#ede9fe;border-radius:99px;height:6px;min-width:60px;"><div style="background:#7c3aed;height:6px;border-radius:99px;width:${Math.min(Math.max(share, 0), 100)}%;"></div></div>
+                          <span style="font-weight:700;color:#7c3aed;font-size:11px;white-space:nowrap;">${share.toFixed(1)}%</span>
+                        </div>
+                      </td>
+                    </tr>`;
+                      })
+                      .join('')}
+                    <tr style="background:#1e293b;">
+                      <td colspan="3" style="padding:10px 12px;font-weight:900;color:#fff;font-size:11px;text-transform:uppercase;letter-spacing:1px;">TOTAL</td>
+                      <td style="padding:10px 12px;text-align:center;font-weight:800;color:#94a3b8;">${paOrdersTotalY.toLocaleString()}</td>
+                      <td style="padding:10px 12px;text-align:right;font-family:monospace;font-weight:900;color:#ddd6fe;background:#4c1d95;">${fmt(paSalesTotalY)}</td>
+                      <td style="padding:10px 12px;text-align:center;font-weight:800;color:#94a3b8;">100%</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <p style="margin:8px 2px 0 2px;color:#94a3b8;font-size:10px;line-height:1.5;">Top Branch is ranked by Actual Sales (Generic + Branded − Discount from the daily reports). Top PA adds up every order a PA created across <strong>all</strong> drugstore branches this year (order totals), so covering shifts at another branch still counts — branches are listed biggest first. PA totals come from the orders themselves, so they can differ a little from the daily-report figures above.</p>
+              ` : ''}
+              ` : ''}
+
+            </div>
+
+            <div style="padding:24px 32px;text-align:center;border-top:1px solid #e2e8f0;">
+              <p style="margin:0 0 4px 0;color:#94a3b8;font-size:11px;font-weight:600;letter-spacing:1px;">ECONO PHARMA TRADING</p>
+              <p style="margin:0;color:#cbd5e1;font-size:10px;">Generated automatically • ${new Date().toLocaleString('en-PH', { timeZone: 'Asia/Manila' })}</p>
+            </div>
+          </div></body></html>
+        `;
+
+        try {
+          await resend.emails.send({
+            from: 'Econo Drugstore <stock@alerts.econo-pos.com>',
+            to: emailList,
+            subject: `🏆 Yearly Report - ${yearLabel} | ${org.name}`,
+            html,
+          });
+          console.log(`✅ Yearly email sent to ${emailList.join(', ')} (${org.name})`);
+        } catch (err: any) {
+          console.error(`❌ Yearly email failed for ${org.name}:`, err);
+        }
+      } // end org loop
+
+      return NextResponse.json({ success: true, message: `Yearly report sent for ${yearLabel}` });
     }
 
     return NextResponse.json({ success: true });
