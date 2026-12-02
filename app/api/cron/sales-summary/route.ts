@@ -5682,7 +5682,7 @@ export async function GET(request: Request) {
           fetchAllRows('orders', (from, to) =>
             supabaseAdmin
               .from('orders')
-              .select('id, branch_id, created_date_pht, total_amount, generic_amt, branded_amt, discount_total, client_name, agent, created_by, status, remaining_balance')
+              .select('id, branch_id, created_date_pht, total_amount, generic_amt, branded_amt, discount_total, client_name, agent, created_by, status, remaining_balance, created_at')
               .in('branch_id', allIdsY)
               .gte('created_date_pht', yearStart)
               .lte('created_date_pht', yearEnd)
@@ -5805,14 +5805,19 @@ export async function GET(request: Request) {
 
         type AgentYear = {
           name: string; collGenNet: number; collected: number; pdc: number;
-          sales: number; soCount: number;
+          sales: number; salesGenNet: number; soCount: number;
+          firstDate: string | null; // first SO or payment this year — the agent's quota starts counting here
+          dailyColl: Map<string, number>; // report_date → counted generic-net collections that day (for Days Hit)
           clients: Map<string, { sales: number; soCount: number; paid: number; owed: number }>;
         };
         const agentMapY = new Map<string, AgentYear>();
         const getAgentY = (key: string, display: string) => {
           if (!agentMapY.has(key))
-            agentMapY.set(key, { name: display, collGenNet: 0, collected: 0, pdc: 0, sales: 0, soCount: 0, clients: new Map() });
+            agentMapY.set(key, { name: display, collGenNet: 0, collected: 0, pdc: 0, sales: 0, salesGenNet: 0, soCount: 0, firstDate: null, dailyColl: new Map(), clients: new Map() });
           return agentMapY.get(key)!;
+        };
+        const markActiveY = (a: AgentYear, day: string | null | undefined) => {
+          if (day && (!a.firstDate || day < a.firstDate)) a.firstDate = day;
         };
         const getClientY = (a: AgentYear, client: string) => {
           if (!a.clients.has(client)) a.clients.set(client, { sales: 0, soCount: 0, paid: 0, owed: 0 });
@@ -5827,7 +5832,9 @@ export async function GET(request: Request) {
             const a = getAgentY(display.toUpperCase(), display);
             const amt = Number(o.total_amount || 0);
             a.sales += amt;
+            a.salesGenNet += Number(o.generic_amt || 0) - Number(o.discount_total || 0);
             a.soCount += 1;
+            markActiveY(a, o.created_date_pht);
             const c = getClientY(a, o.client_name || 'WALK-IN');
             c.sales += amt;
             c.soCount += 1;
@@ -5842,13 +5849,18 @@ export async function GET(request: Request) {
             const key = payAgentKeyY(p);
             const a = getAgentY(key, ((p.orders as any)?.agent || 'MAIN OFFICE').trim());
             const amt = Number(p.amount || 0);
+            markActiveY(a, p.report_date);
             if (isPdcY(p)) {
               a.pdc += amt;
               return;
             }
             a.collected += amt;
             const method = (p.payment_method || 'CASH').toUpperCase();
-            if (method === 'CASH' || method === 'ONLINE' || method === 'CHEQUE') a.collGenNet += genNetShareY(p);
+            if (method === 'CASH' || method === 'ONLINE' || method === 'CHEQUE') {
+              const share = genNetShareY(p);
+              a.collGenNet += share;
+              a.dailyColl.set(p.report_date, (a.dailyColl.get(p.report_date) || 0) + share);
+            }
             getClientY(a, payClientY(p)).paid += amt;
           });
 
@@ -5865,6 +5877,62 @@ export async function GET(request: Request) {
           pdc: agentRowsY.reduce((s, [, a]) => s + a.pdc, 0),
           sales: agentRowsY.reduce((s, [, a]) => s + a.sales, 0),
           soCount: agentRowsY.reduce((s, [, a]) => s + a.soCount, 0),
+        };
+
+        // ── Agent yearly quota ──
+        // Same daily quota as the Agent Quota Checker: agent_weekly_quota ÷ 6 per working day (Mon–Sat,
+        // no Sunday quota). The POS only started this year, so instead of a full-year figure the daily
+        // quota is multiplied by the Mon–Sat days from the agent's FIRST activity this year (first SO or
+        // payment) to the end of the period — a new hire isn't measured against months before they started.
+        // Quota is generic-net, so both comparisons are generic-net: Collected (generic net) and Sales
+        // (generic − discount of this year's SOs).
+        const { data: agentQuotaProfilesY } = await supabaseAdmin
+          .from('profiles')
+          .select('full_name, agent_weekly_quota')
+          .not('agent_weekly_quota', 'is', null)
+          .gt('agent_weekly_quota', 0);
+        const agentWeeklyQuotaY = new Map<string, number>();
+        (agentQuotaProfilesY || []).forEach((pr: any) => {
+          if (pr.full_name) agentWeeklyQuotaY.set(pr.full_name.trim().toUpperCase(), Number(pr.agent_weekly_quota || 0));
+        });
+        const countMonSatDaysY = (from: string, to: string) => {
+          let n = 0;
+          const d = new Date(from + 'T00:00:00Z');
+          const end = new Date(to + 'T00:00:00Z');
+          while (d <= end) {
+            if (d.getUTCDay() !== 0) n += 1;
+            d.setUTCDate(d.getUTCDate() + 1);
+          }
+          return n;
+        };
+        // Days Hit = Mon–Sat days (from the agent's first activity) where that day's counted generic-net
+        // collections reached the daily quota — the same check as the daily Agent Quota / ₱200 incentive.
+        // Sunday collections still count toward the yearly total, but Sunday has no daily quota.
+        const agentQuotaY = new Map<string, { daily: number; days: number; quota: number; daysHit: number }>();
+        agentRowsY.forEach(([key, a]) => {
+          const weekly = agentWeeklyQuotaY.get(key) || 0;
+          if (isHouseKey(key) || weekly <= 0 || !a.firstDate) {
+            agentQuotaY.set(key, { daily: 0, days: 0, quota: 0, daysHit: 0 });
+            return;
+          }
+          const daily = weekly / 6;
+          const days = countMonSatDaysY(a.firstDate, yearEnd);
+          let daysHit = 0;
+          a.dailyColl.forEach((amt, day) => {
+            if (day < a.firstDate! || day > yearEnd) return;
+            if (new Date(day + 'T00:00:00Z').getUTCDay() === 0) return; // Sunday — no daily quota
+            if (amt >= daily) daysHit += 1;
+          });
+          agentQuotaY.set(key, { daily, days, quota: daily * days, daysHit });
+        });
+        // Totals vs quota only over agents that HAVE a quota (so no-quota agents don't inflate the %)
+        const agentsWithQuotaY = agentRowsY.filter(([k]) => (agentQuotaY.get(k)?.quota || 0) > 0);
+        const agentQuotaTotY = {
+          quota: agentsWithQuotaY.reduce((s, [k]) => s + (agentQuotaY.get(k)?.quota || 0), 0),
+          collGenNet: agentsWithQuotaY.reduce((s, [, a]) => s + a.collGenNet, 0),
+          salesGenNet: agentsWithQuotaY.reduce((s, [, a]) => s + a.salesGenNet, 0),
+          days: agentsWithQuotaY.reduce((s, [k]) => s + (agentQuotaY.get(k)?.days || 0), 0),
+          daysHit: agentsWithQuotaY.reduce((s, [k]) => s + (agentQuotaY.get(k)?.daysHit || 0), 0),
         };
 
         // Top 10 clients per agent, ranked by sales (agents in the same order as the Top Agent table)
@@ -5927,6 +5995,69 @@ export async function GET(request: Request) {
         const paSalesTotalY = paRowsY.reduce((s, [, p]) => s + p.sales, 0);
         const paOrdersTotalY = paRowsY.reduce((s, [, p]) => s + p.orders, 0);
 
+        // ── PA yearly quota ──
+        // Same rules as the Monthly drugstore shift table, applied to every day of the year:
+        //  • a PA "worked" a day at a branch if they created 2+ orders there that day (a single stray
+        //    order isn't a shift); amounts are generic net (generic − discount)
+        //  • normal branch → that day's quota = the branch's daily_generic_quota (whole day)
+        //  • is_multi_shift branch with exactly 2 PAs that day → earlier first order = AM (40% of the
+        //    daily quota), later = PM (60%); 1 PA = whole day; 3+ PAs = no defined split → no quota that day
+        // The PA's yearly quota = the sum of those daily quotas, so it only counts days they actually
+        // worked (the POS started this year; PAs move between branches). Uses each branch's CURRENT
+        // daily quota for every day.
+        const drugBranchByIdY = new Map<string, any>(drugstoreBranchesY.map((b: any) => [b.id, b]));
+        type PaDayY = { branchId: string; user: string; day: string; genNet: number; orders: number; firstAt: number };
+        const paDayMapY = new Map<string, PaDayY>();
+        drugOrdersY.forEach((o: any) => {
+          if (!o.created_by || !o.created_date_pht || !o.created_at) return;
+          const k = `${o.branch_id}__${o.created_by}__${o.created_date_pht}`;
+          const e = paDayMapY.get(k) || { branchId: o.branch_id, user: o.created_by, day: o.created_date_pht, genNet: 0, orders: 0, firstAt: Infinity };
+          e.genNet += Number(o.generic_amt || 0) - Number(o.discount_total || 0);
+          e.orders += 1;
+          const t = new Date(o.created_at).getTime();
+          if (!isNaN(t) && t < e.firstAt) e.firstAt = t;
+          paDayMapY.set(k, e);
+        });
+        const workersByBranchDayY = new Map<string, PaDayY[]>();
+        paDayMapY.forEach((e) => {
+          if (e.orders < 2) return;
+          const k = `${e.branchId}__${e.day}`;
+          const arr = workersByBranchDayY.get(k) || [];
+          arr.push(e);
+          workersByBranchDayY.set(k, arr);
+        });
+        const paQuotaY = new Map<string, { daysWorked: number; quotaDays: number; quota: number; quotaGenNet: number; daysHit: number }>();
+        const getPaQuotaY = (user: string) => {
+          if (!paQuotaY.has(user)) paQuotaY.set(user, { daysWorked: 0, quotaDays: 0, quota: 0, quotaGenNet: 0, daysHit: 0 });
+          return paQuotaY.get(user)!;
+        };
+        const creditPaDayY = (e: PaDayY, dayQuota: number | null) => {
+          const q = getPaQuotaY(e.user);
+          q.daysWorked += 1;
+          if (dayQuota === null || dayQuota <= 0) return; // worked, but no quota that day
+          q.quotaDays += 1;
+          q.quota += dayQuota;
+          q.quotaGenNet += e.genNet;
+          if (e.genNet >= dayQuota) q.daysHit += 1;
+        };
+        workersByBranchDayY.forEach((entries) => {
+          const b = drugBranchByIdY.get(entries[0].branchId);
+          const dq = Number(b?.daily_generic_quota || 0);
+          if (b?.is_multi_shift !== true || entries.length === 1) {
+            entries.forEach((e) => creditPaDayY(e, dq));
+          } else if (entries.length === 2) {
+            const [am, pm] = [...entries].sort((x, y) => x.firstAt - y.firstAt);
+            creditPaDayY(am, dq * 0.4);
+            creditPaDayY(pm, dq * 0.6);
+          } else {
+            entries.forEach((e) => creditPaDayY(e, null));
+          }
+        });
+        const paQuotaTotY = Array.from(paQuotaY.values()).reduce(
+          (t, q) => ({ daysWorked: t.daysWorked + q.daysWorked, quota: t.quota + q.quota, quotaGenNet: t.quotaGenNet + q.quotaGenNet, daysHit: t.daysHit + q.daysHit, quotaDays: t.quotaDays + q.quotaDays }),
+          { daysWorked: 0, quota: 0, quotaGenNet: 0, daysHit: 0, quotaDays: 0 }
+        );
+
         // ════════════════════════════════════
         // BUILD EMAIL HTML
         // ════════════════════════════════════
@@ -5939,11 +6070,37 @@ export async function GET(request: Request) {
         const card = (label: string, value: string, sub: string, bg: string, border: string, color: string) =>
           `<div style="flex:1;min-width:140px;background:${bg};border:2px solid ${border};border-radius:10px;padding:16px;text-align:center;"><div style="font-size:10px;font-weight:700;color:${color};letter-spacing:2px;text-transform:uppercase;margin-bottom:6px;">${label}</div><div style="font-size:20px;font-weight:900;color:${color};font-family:monospace;">${value}</div><div style="font-size:10px;color:#64748b;margin-top:4px;">${sub}</div></div>`;
         const netColor = (n: number) => (n >= 0 ? '#16a34a' : '#dc2626');
+        // % of quota: green ≥100, amber ≥75, red below — same thresholds as the Quota Report tables
+        const quotaPctCell = (actual: number, quota: number, sub = '') => {
+          if (quota <= 0) return `<td style="padding:9px 12px;text-align:center;color:#94a3b8;">—</td>`;
+          const pct = (actual / quota) * 100;
+          const c = pct >= 100 ? '#16a34a' : pct >= 75 ? '#d97706' : '#dc2626';
+          return `<td style="padding:9px 12px;text-align:center;"><span style="font-weight:800;color:${c};">${pct.toFixed(1)}%${pct >= 100 ? ' ✓' : ''}</span>${sub ? `<br><span style="font-size:10px;color:#94a3b8;font-family:monospace;">${sub}</span>` : ''}</td>`;
+        };
+        // "31 / 254" + hit-rate bar (green 75%+, amber 50%+, red below) — used by the agent and PA tables
+        const daysHitCell = (hit: number, of: number) => {
+          if (of <= 0) return `<td style="padding:9px 12px;text-align:center;color:#94a3b8;background:#f8fafc;">—</td>`;
+          const rate = (hit / of) * 100;
+          const c = rate >= 75 ? '#16a34a' : rate >= 50 ? '#d97706' : '#dc2626';
+          return `<td style="padding:9px 12px;text-align:center;background:#f8fafc;white-space:nowrap;"><span style="font-size:16px;font-weight:900;color:${c};">${hit}</span><span style="font-size:11px;color:#64748b;"> / ${of}</span>
+                        <div style="display:flex;align-items:center;gap:6px;margin-top:4px;">
+                          <div style="flex:1;background:#e2e8f0;border-radius:99px;height:5px;min-width:50px;"><div style="background:${c};height:5px;border-radius:99px;width:${Math.min(Math.max(rate, 0), 100)}%;"></div></div>
+                          <span style="font-weight:700;color:${c};font-size:10px;">${rate.toFixed(0)}%</span>
+                        </div></td>`;
+        };
+        const quotaPctTotal = (actual: number, quota: number) => {
+          if (quota <= 0) return '—';
+          const pct = (actual / quota) * 100;
+          return `<span style="color:${pct >= 100 ? '#34d399' : pct >= 75 ? '#fcd34d' : '#fca5a5'};">${pct.toFixed(1)}%</span>`;
+        };
         const trophy = (label: string, name: string, line: string) =>
           `<div style="background:linear-gradient(135deg,#fef9c3,#fde68a);border:2px solid #facc15;border-radius:12px;padding:18px 20px;margin-bottom:14px;text-align:center;"><div style="color:#854d0e;font-size:11px;font-weight:800;letter-spacing:3px;text-transform:uppercase;">🏆 ${label}</div><div style="color:#422006;font-size:24px;font-weight:900;margin:6px 0 4px 0;">${name}</div><div style="color:#a16207;font-size:12px;">${line}</div></div>`;
 
         // Section 1 rows
-        const perfCells = (d: { gen: number; brd: number; disc: number; actualSales: number; expenses: number; poGen: number; poBrd: number; netIncome: number }, bold: boolean) => `
+        // PO Other = PO total_amount not split into generic/branded, so PO Generic + PO Branded + PO Other
+        // always equals what Net Income subtracts. (Negative only if a PO's split exceeds its total.)
+        const poOtherText = (n: number) => (Math.abs(n) < 0.01 ? '—' : n > 0 ? '- ' + fmt(n) : '+ ' + fmt(-n));
+        const perfCells = (d: { gen: number; brd: number; disc: number; actualSales: number; expenses: number; poGen: number; poBrd: number; poTotal: number; netIncome: number }, bold: boolean) => `
                       <td style="padding:9px 12px;text-align:right;font-family:monospace;color:#3b82f6;${bold ? 'font-weight:800;' : ''}">${fmt(d.gen)}</td>
                       <td style="padding:9px 12px;text-align:right;font-family:monospace;color:#9333ea;${bold ? 'font-weight:800;' : ''}">${fmt(d.brd)}</td>
                       <td style="padding:9px 12px;text-align:right;font-family:monospace;color:#e11d48;${bold ? 'font-weight:800;' : ''}">${d.disc > 0 ? '- ' + fmt(d.disc) : '—'}</td>
@@ -5951,6 +6108,7 @@ export async function GET(request: Request) {
                       <td style="padding:9px 12px;text-align:right;font-family:monospace;color:#dc2626;${bold ? 'font-weight:800;' : ''}">${d.expenses > 0 ? '- ' + fmt(d.expenses) : '—'}</td>
                       <td style="padding:9px 12px;text-align:right;font-family:monospace;color:#3b82f6;${bold ? 'font-weight:800;' : ''}">${d.poGen > 0 ? '- ' + fmt(d.poGen) : '—'}</td>
                       <td style="padding:9px 12px;text-align:right;font-family:monospace;color:#9333ea;${bold ? 'font-weight:800;' : ''}">${d.poBrd > 0 ? '- ' + fmt(d.poBrd) : '—'}</td>
+                      <td style="padding:9px 12px;text-align:right;font-family:monospace;color:#d97706;${bold ? 'font-weight:800;' : ''}">${poOtherText(d.poTotal - d.poGen - d.poBrd)}</td>
                       <td style="padding:9px 12px;text-align:right;font-family:monospace;font-weight:900;color:${netColor(d.netIncome)};background:${d.netIncome >= 0 ? '#f0fdf4' : '#fef2f2'};">${fmt(d.netIncome)}</td>`;
         const perfBranchRows = (rows: YearBranchRow[]) =>
           rows
@@ -5962,7 +6120,7 @@ export async function GET(request: Request) {
             )
             .join('');
         const perfGroupHeader = (label: string) =>
-          `<tr style="background:#e2e8f0;"><td colspan="9" style="padding:8px 12px;font-weight:900;color:#334155;font-size:11px;letter-spacing:2px;text-transform:uppercase;">${label}</td></tr>`;
+          `<tr style="background:#e2e8f0;"><td colspan="10" style="padding:8px 12px;font-weight:900;color:#334155;font-size:11px;letter-spacing:2px;text-transform:uppercase;">${label}</td></tr>`;
         const perfSubtotal = (label: string, t: ReturnType<typeof sumRows>) =>
           `<tr style="background:#f1f5f9;border-top:2px solid #cbd5e1;border-bottom:2px solid #cbd5e1;"><td style="padding:9px 12px;font-weight:900;color:#334155;font-size:11px;text-transform:uppercase;letter-spacing:1px;">${label}</td>${perfCells(t, true)}</tr>`;
 
@@ -5993,7 +6151,7 @@ export async function GET(request: Request) {
                 ${card('📊 Net Income', fmt(grandTotY.netIncome), 'Sales − Expenses − POs', grandTotY.netIncome >= 0 ? '#f0fdf4' : '#fef2f2', grandTotY.netIncome >= 0 ? '#10b981' : '#ef4444', grandTotY.netIncome >= 0 ? '#14532d' : '#991b1b')}
               </div>
               <div style="overflow-x:auto;border-radius:10px;border:1px solid #e2e8f0;margin-bottom:8px;">
-                <table style="width:100%;border-collapse:collapse;font-size:12px;min-width:980px;white-space:nowrap;">
+                <table style="width:100%;border-collapse:collapse;font-size:12px;min-width:1080px;white-space:nowrap;">
                   <thead>
                     <tr style="background:#1e293b;color:#94a3b8;text-align:left;">
                       ${th('Branch')}
@@ -6004,6 +6162,7 @@ export async function GET(request: Request) {
                       ${th('Expenses', 'right')}
                       ${th('PO Generic', 'right')}
                       ${th('PO Branded', 'right')}
+                      ${th('PO Other', 'right')}
                       ${th('Net Income', 'right', 'background:#064e3b;color:#34d399;')}
                     </tr>
                   </thead>
@@ -6019,12 +6178,13 @@ export async function GET(request: Request) {
                       <td style="padding:11px 12px;text-align:right;font-family:monospace;font-weight:800;color:#fca5a5;">${grandTotY.expenses > 0 ? '- ' + fmt(grandTotY.expenses) : '—'}</td>
                       <td style="padding:11px 12px;text-align:right;font-family:monospace;font-weight:800;color:#93c5fd;">${grandTotY.poGen > 0 ? '- ' + fmt(grandTotY.poGen) : '—'}</td>
                       <td style="padding:11px 12px;text-align:right;font-family:monospace;font-weight:800;color:#c4b5fd;">${grandTotY.poBrd > 0 ? '- ' + fmt(grandTotY.poBrd) : '—'}</td>
+                      <td style="padding:11px 12px;text-align:right;font-family:monospace;font-weight:800;color:#fcd34d;">${poOtherText(grandTotY.poTotal - grandTotY.poGen - grandTotY.poBrd)}</td>
                       <td style="padding:11px 12px;text-align:right;font-family:monospace;font-weight:900;color:${grandTotY.netIncome >= 0 ? '#34d399' : '#fca5a5'};background:#064e3b;">${fmt(grandTotY.netIncome)}</td>
                     </tr>
                   </tbody>
                 </table>
               </div>
-              <p style="margin:8px 2px 0 2px;color:#94a3b8;font-size:10px;line-height:1.5;">Generic / Branded / Discount = the year's daily reports. <strong>Actual Sales</strong> = Generic + Branded − Discount${officeTotY.others > 0 ? `; office branches also exclude office-account ("Others") orders — ${fmt(officeTotY.others)} this year` : ''}. Expenses: office branches from daily expenses, drugstores from the daily report's expenses. <strong>Net Income</strong> = Actual Sales − Expenses − Purchase Orders. It's cash-basis: POs are stock <em>bought</em> this year, not the cost of what was sold, so a year of heavy restocking reads lower than the true margin.${Math.abs(poUnsplit) >= 0.01 ? ` ${fmt(poUnsplit)} of PO totals isn't split into generic/branded, so the two PO columns add up to less than what Net Income subtracts.` : ''}</p>
+              <p style="margin:8px 2px 0 2px;color:#94a3b8;font-size:10px;line-height:1.5;">Generic / Branded / Discount = the year's daily reports. <strong>Actual Sales</strong> = Generic + Branded − Discount${officeTotY.others > 0 ? `; office branches also exclude office-account ("Others") orders — ${fmt(officeTotY.others)} this year` : ''}. Expenses: office branches from daily expenses, drugstores from the daily report's expenses. <strong>Net Income</strong> = Actual Sales − Expenses − Purchase Orders. It's cash-basis: POs are stock <em>bought</em> this year, not the cost of what was sold, so a year of heavy restocking reads lower than the true margin.${Math.abs(poUnsplit) >= 0.01 ? ` <strong>PO Other</strong> = PO amounts not split into generic/branded (${fmt(poUnsplit)} this year) — PO Generic + PO Branded + PO Other = the full PO total Net Income subtracts.` : ''}</p>
 
               ${officeBranchesY.length > 0 ? `
               <!-- ══════ SECTION 2: OFFICE AWARDS ══════ -->
@@ -6032,20 +6192,24 @@ export async function GET(request: Request) {
 
               ${sectionTitle('Top Agent — by Collections', '#0d9488')}
               ${topAgentY
-                ? trophy(`Top Agent of ${yearLabel}`, topAgentY.name, `${fmt(topAgentY.collGenNet)} collected (generic net) • ${fmt(topAgentY.sales)} sales`)
+                ? trophy(`Top Agent of ${yearLabel}`, topAgentY.name, `${fmt(topAgentY.collGenNet)} collected (generic net) • ${fmt(topAgentY.sales)} sales${(agentQuotaY.get(rankedAgentsY[0][0])?.quota || 0) > 0 ? ` • ${pctOf(topAgentY.collGenNet, agentQuotaY.get(rankedAgentsY[0][0])!.quota)} of quota • hit quota ${agentQuotaY.get(rankedAgentsY[0][0])!.daysHit} of ${agentQuotaY.get(rankedAgentsY[0][0])!.days} days` : ''}`)
                 : '<p style="color:#94a3b8;font-style:italic;font-size:12px;">No agent collections recorded this year.</p>'}
               ${agentRowsY.length > 0 ? `
               <div style="overflow-x:auto;border-radius:10px;border:1px solid #99f6e4;margin-bottom:8px;">
-                <table style="width:100%;border-collapse:collapse;font-size:12px;min-width:760px;">
+                <table style="width:100%;border-collapse:collapse;font-size:12px;min-width:1180px;">
                   <thead>
                     <tr style="background:#1e293b;color:#94a3b8;text-align:left;">
                       ${th('Rank', 'center')}
                       ${th('Agent')}
+                      ${th('Days Hit Quota<br><span style="font-size:8px;text-transform:none;letter-spacing:0;">hit / Mon–Sat days</span>', 'center', 'background:#334155;color:#e2e8f0;')}
                       ${th('Collected<br><span style="font-size:8px;text-transform:none;letter-spacing:0;">generic net · ranking basis</span>', 'right', 'background:#134e4a;color:#5eead4;')}
                       ${th('Total Collected', 'right')}
                       ${th('PDC<br><span style="font-size:8px;text-transform:none;letter-spacing:0;">not included</span>', 'right')}
                       ${th('Sales', 'right')}
                       ${th('# SOs', 'center')}
+                      ${th('Yearly Quota<br><span style="font-size:8px;text-transform:none;letter-spacing:0;">daily × Mon–Sat days</span>', 'right', 'background:#334155;color:#e2e8f0;')}
+                      ${th('Collected<br><span style="font-size:8px;text-transform:none;letter-spacing:0;">% of quota</span>', 'center')}
+                      ${th('Sales<br><span style="font-size:8px;text-transform:none;letter-spacing:0;">% of quota · generic net</span>', 'center')}
                     </tr>
                   </thead>
                   <tbody>
@@ -6056,26 +6220,39 @@ export async function GET(request: Request) {
                         return `<tr style="background:${rowBg};border-bottom:1px solid #f1f5f9;">
                       <td style="padding:9px 12px;text-align:center;font-size:14px;">${rank}</td>
                       <td style="padding:9px 12px;font-weight:700;color:#111827;">${a.name}${isHouseKey(key) ? '<br><span style="font-weight:400;font-size:10px;color:#94a3b8;">no agent on SO — not ranked</span>' : ''}</td>
+                      ${daysHitCell(agentQuotaY.get(key)?.daysHit || 0, agentQuotaY.get(key)?.days || 0)}
                       <td style="padding:9px 12px;text-align:right;font-family:monospace;font-weight:900;color:#0f766e;background:#f0fdfa;">${fmt(a.collGenNet)}</td>
                       <td style="padding:9px 12px;text-align:right;font-family:monospace;color:#334155;">${fmt(a.collected)}</td>
                       <td style="padding:9px 12px;text-align:right;font-family:monospace;color:#d97706;">${a.pdc > 0 ? fmt(a.pdc) : '—'}</td>
                       <td style="padding:9px 12px;text-align:right;font-family:monospace;font-weight:700;color:#7c3aed;">${fmt(a.sales)}</td>
                       <td style="padding:9px 12px;text-align:center;color:#64748b;">${a.soCount}</td>
+                      ${(() => {
+                        const q = agentQuotaY.get(key) || { daily: 0, days: 0, quota: 0 };
+                        return q.quota > 0
+                          ? `<td style="padding:9px 12px;text-align:right;font-family:monospace;color:#334155;background:#f8fafc;white-space:nowrap;">${fmt(q.quota)}<br><span style="font-size:10px;color:#94a3b8;">${fmt(q.daily)}/day × ${q.days} days</span></td>`
+                          : `<td style="padding:9px 12px;text-align:right;color:#94a3b8;background:#f8fafc;font-size:11px;">${isHouseKey(key) ? '—' : 'No quota set'}</td>`;
+                      })()}
+                      ${quotaPctCell(a.collGenNet, agentQuotaY.get(key)?.quota || 0)}
+                      ${quotaPctCell(a.salesGenNet, agentQuotaY.get(key)?.quota || 0, fmt(a.salesGenNet))}
                     </tr>`;
                       })
                       .join('')}
                     <tr style="background:#1e293b;">
                       <td colspan="2" style="padding:10px 12px;font-weight:900;color:#fff;font-size:11px;text-transform:uppercase;letter-spacing:1px;">TOTAL</td>
+                      <td style="padding:10px 12px;text-align:center;font-weight:800;color:#e2e8f0;background:#334155;white-space:nowrap;">${agentQuotaTotY.days > 0 ? `${agentQuotaTotY.daysHit} / ${agentQuotaTotY.days} (${((agentQuotaTotY.daysHit / agentQuotaTotY.days) * 100).toFixed(0)}%)` : '—'}</td>
                       <td style="padding:10px 12px;text-align:right;font-family:monospace;font-weight:900;color:#5eead4;background:#134e4a;">${fmt(agentTotY.collGenNet)}</td>
                       <td style="padding:10px 12px;text-align:right;font-family:monospace;font-weight:800;color:#e2e8f0;">${fmt(agentTotY.collected)}</td>
                       <td style="padding:10px 12px;text-align:right;font-family:monospace;font-weight:800;color:#fbbf24;">${agentTotY.pdc > 0 ? fmt(agentTotY.pdc) : '—'}</td>
                       <td style="padding:10px 12px;text-align:right;font-family:monospace;font-weight:800;color:#c4b5fd;">${fmt(agentTotY.sales)}</td>
                       <td style="padding:10px 12px;text-align:center;font-weight:800;color:#94a3b8;">${agentTotY.soCount}</td>
+                      <td style="padding:10px 12px;text-align:right;font-family:monospace;font-weight:800;color:#e2e8f0;background:#334155;">${agentQuotaTotY.quota > 0 ? fmt(agentQuotaTotY.quota) : '—'}</td>
+                      <td style="padding:10px 12px;text-align:center;font-weight:800;">${quotaPctTotal(agentQuotaTotY.collGenNet, agentQuotaTotY.quota)}</td>
+                      <td style="padding:10px 12px;text-align:center;font-weight:800;">${quotaPctTotal(agentQuotaTotY.salesGenNet, agentQuotaTotY.quota)}</td>
                     </tr>
                   </tbody>
                 </table>
               </div>
-              <p style="margin:8px 2px 24px 2px;color:#94a3b8;font-size:10px;line-height:1.5;">Ranked by <strong>Collected (generic net)</strong> — same rules as the Agent Quota Checker: only the generic − discount share of each payment counts (branded never counts; payments with no linked SO don't count). Cash, online and dated cheques count; post-dated cheques don't and are shown separately. Total Collected = everything collected this year except PDCs. Sales = this year's SOs. Office accounts excluded throughout.</p>
+              <p style="margin:8px 2px 24px 2px;color:#94a3b8;font-size:10px;line-height:1.5;">Ranked by <strong>Collected (generic net)</strong> — same rules as the Agent Quota Checker: only the generic − discount share of each payment counts (branded never counts; payments with no linked SO don't count). Cash, online and dated cheques count; post-dated cheques don't and are shown separately. Total Collected = everything collected this year except PDCs. Sales = this year's SOs. Office accounts excluded throughout. <strong>Yearly Quota</strong> = the agent's daily quota (weekly quota ÷ 6) × the Mon–Sat days from their first SO or payment this year to ${yearEnd} — the POS started this year, so nobody is measured against days before they were on it. The quota is generic-net, so both % columns are generic net: Collected % uses Collected (generic net), Sales % uses generic − discount of their SOs (shown under the %). <strong>Days Hit Quota</strong> = Mon–Sat days their counted generic-net collections that day reached the daily quota — the same check as the daily ₱200 incentive (Sunday collections count toward the year but have no daily quota). Totals cover agents with a quota only.</p>
               ` : ''}
 
               ${sectionTitle('Top 10 Clients per Agent — by Sales', '#f59e0b')}
@@ -6138,7 +6315,7 @@ export async function GET(request: Request) {
                 ${card('💊 Generic', fmt(drugTotY.gen), `Branded ${fmt(drugTotY.brd)}`, '#eff6ff', '#93c5fd', '#1e3a8a')}
                 ${card('💰 Actual Sales', fmt(drugTotY.actualSales), `Discount − ${fmt(drugTotY.disc)}`, '#f0fdf4', '#86efac', '#14532d')}
                 ${card('🧾 Expenses', fmt(drugTotY.expenses), 'All drugstores', '#fef2f2', '#fca5a5', '#991b1b')}
-                ${card('📦 Purchase Orders', fmt(drugTotY.poTotal), `Gen ${fmt(drugTotY.poGen)} • Brd ${fmt(drugTotY.poBrd)}`, '#fff7ed', '#fdba74', '#9a3412')}
+                ${card('📦 Purchase Orders', fmt(drugTotY.poTotal), `Gen ${fmt(drugTotY.poGen)} • Brd ${fmt(drugTotY.poBrd)}${Math.abs(drugTotY.poTotal - drugTotY.poGen - drugTotY.poBrd) >= 0.01 ? ` • Other ${fmt(drugTotY.poTotal - drugTotY.poGen - drugTotY.poBrd)}` : ''}`, '#fff7ed', '#fdba74', '#9a3412')}
                 ${card('📊 Net Income', fmt(drugTotY.netIncome), 'Sales − Expenses − POs', drugTotY.netIncome >= 0 ? '#f0fdf4' : '#fef2f2', drugTotY.netIncome >= 0 ? '#10b981' : '#ef4444', drugTotY.netIncome >= 0 ? '#14532d' : '#991b1b')}
               </div>
 
@@ -6193,19 +6370,27 @@ export async function GET(request: Request) {
 
               ${sectionTitle('Top PA — Overall Sales, All Drugstore Branches', '#8b5cf6')}
               ${topPaY
-                ? trophy(`Top PA of ${yearLabel}`, topPaY.name, `${fmt(topPaY.sales)} sales • ${topPaY.orders.toLocaleString()} orders • ${pctOf(topPaY.sales, paSalesTotalY)} of all drugstore orders`)
+                ? trophy(`Top PA of ${yearLabel}`, topPaY.name, `${fmt(topPaY.sales)} sales • ${topPaY.orders.toLocaleString()} orders • ${pctOf(topPaY.sales, paSalesTotalY)} of all drugstore orders${(() => {
+                    const q = paQuotaY.get(paRowsY.find(([k]) => k !== 'UNASSIGNED')![0]);
+                    return q && q.quota > 0 ? ` • ${pctOf(q.quotaGenNet, q.quota)} of quota • hit quota ${q.daysHit} of ${q.quotaDays} days` : '';
+                  })()}`)
                 : '<p style="color:#94a3b8;font-style:italic;font-size:12px;">No drugstore orders recorded this year.</p>'}
               ${paRowsY.length > 0 ? `
               <div style="overflow-x:auto;border-radius:10px;border:1px solid #e9d5ff;margin-bottom:8px;">
-                <table style="width:100%;border-collapse:collapse;font-size:12px;min-width:700px;">
+                <table style="width:100%;border-collapse:collapse;font-size:12px;min-width:1180px;">
                   <thead>
                     <tr style="background:#1e293b;color:#94a3b8;text-align:left;">
                       ${th('Rank', 'center')}
                       ${th('Pharmacy Assistant')}
+                      ${th('Days Worked', 'center', 'background:#334155;color:#e2e8f0;')}
+                      ${th('Days Hit Quota<br><span style="font-size:8px;text-transform:none;letter-spacing:0;">hit / days with quota</span>', 'center', 'background:#334155;color:#e2e8f0;')}
                       ${th('Branches Worked')}
                       ${th('# Orders', 'center')}
                       ${th('Total Sales', 'right', 'background:#4c1d95;color:#ddd6fe;')}
                       ${th('% of Drugstore', 'center')}
+                      ${th('Yearly Quota<br><span style="font-size:8px;text-transform:none;letter-spacing:0;">sum of daily quotas</span>', 'right')}
+                      ${th('Generic Net<br><span style="font-size:8px;text-transform:none;letter-spacing:0;">on quota days</span>', 'right')}
+                      ${th('% of Quota', 'center')}
                     </tr>
                   </thead>
                   <tbody>
@@ -6217,9 +6402,17 @@ export async function GET(request: Request) {
                           .sort((a, b) => b[1] - a[1])
                           .map(([bn]) => bn)
                           .join(', ');
+                        const q = paQuotaY.get(key);
+                        const noQuotaDays = q ? q.daysWorked - q.quotaDays : 0;
+                        const dash = (align: string, extra = '') => `<td style="padding:9px 12px;text-align:${align};color:#94a3b8;${extra}">—</td>`;
+                        const daysWorkedCell = q
+                          ? `<td style="padding:9px 12px;text-align:center;background:#f8fafc;"><span style="font-size:16px;font-weight:900;color:#1e293b;">${q.daysWorked}</span><span style="font-size:10px;color:#64748b;"> days</span>${noQuotaDays > 0 ? `<br><span style="font-size:10px;color:#94a3b8;">${noQuotaDays} w/o quota</span>` : ''}</td>`
+                          : dash('center', 'background:#f8fafc;');
                         return `<tr style="background:${i === 0 && !unassigned ? '#fefce8' : i % 2 === 0 ? '#faf5ff' : '#ffffff'};border-bottom:1px solid #e9d5ff;">
                       <td style="padding:9px 12px;text-align:center;font-size:14px;">${unassigned ? '—' : medal(i)}</td>
                       <td style="padding:9px 12px;font-weight:700;color:#111827;">${p.name}${unassigned ? '<br><span style="font-weight:400;font-size:10px;color:#94a3b8;">no creator on order — not ranked</span>' : ''}</td>
+                      ${daysWorkedCell}
+                      ${daysHitCell(q?.daysHit || 0, q?.quotaDays || 0)}
                       <td style="padding:9px 12px;color:#64748b;font-size:11px;">${branchList}</td>
                       <td style="padding:9px 12px;text-align:center;color:#64748b;">${p.orders.toLocaleString()}</td>
                       <td style="padding:9px 12px;text-align:right;font-family:monospace;font-weight:800;color:#7c3aed;background:#faf5ff;">${fmt(p.sales)}</td>
@@ -6229,19 +6422,28 @@ export async function GET(request: Request) {
                           <span style="font-weight:700;color:#7c3aed;font-size:11px;white-space:nowrap;">${share.toFixed(1)}%</span>
                         </div>
                       </td>
+                      ${q && q.quota > 0 ? `<td style="padding:9px 12px;text-align:right;font-family:monospace;color:#334155;">${fmt(q.quota)}</td>` : dash('right')}
+                      ${q && q.quotaDays > 0 ? `<td style="padding:9px 12px;text-align:right;font-family:monospace;color:#3b82f6;">${fmt(q.quotaGenNet)}</td>` : dash('right')}
+                      ${q ? quotaPctCell(q.quotaGenNet, q.quota) : dash('center')}
                     </tr>`;
                       })
                       .join('')}
                     <tr style="background:#1e293b;">
-                      <td colspan="3" style="padding:10px 12px;font-weight:900;color:#fff;font-size:11px;text-transform:uppercase;letter-spacing:1px;">TOTAL</td>
+                      <td colspan="2" style="padding:10px 12px;font-weight:900;color:#fff;font-size:11px;text-transform:uppercase;letter-spacing:1px;">TOTAL</td>
+                      <td style="padding:10px 12px;text-align:center;font-weight:800;color:#e2e8f0;background:#334155;">${paQuotaTotY.daysWorked}</td>
+                      <td style="padding:10px 12px;text-align:center;font-weight:800;color:#e2e8f0;background:#334155;white-space:nowrap;">${paQuotaTotY.quotaDays > 0 ? `${paQuotaTotY.daysHit} / ${paQuotaTotY.quotaDays} (${((paQuotaTotY.daysHit / paQuotaTotY.quotaDays) * 100).toFixed(0)}%)` : '—'}</td>
+                      <td></td>
                       <td style="padding:10px 12px;text-align:center;font-weight:800;color:#94a3b8;">${paOrdersTotalY.toLocaleString()}</td>
                       <td style="padding:10px 12px;text-align:right;font-family:monospace;font-weight:900;color:#ddd6fe;background:#4c1d95;">${fmt(paSalesTotalY)}</td>
                       <td style="padding:10px 12px;text-align:center;font-weight:800;color:#94a3b8;">100%</td>
+                      <td style="padding:10px 12px;text-align:right;font-family:monospace;font-weight:800;color:#e2e8f0;">${paQuotaTotY.quota > 0 ? fmt(paQuotaTotY.quota) : '—'}</td>
+                      <td style="padding:10px 12px;text-align:right;font-family:monospace;font-weight:800;color:#93c5fd;">${paQuotaTotY.quotaDays > 0 ? fmt(paQuotaTotY.quotaGenNet) : '—'}</td>
+                      <td style="padding:10px 12px;text-align:center;font-weight:800;">${quotaPctTotal(paQuotaTotY.quotaGenNet, paQuotaTotY.quota)}</td>
                     </tr>
                   </tbody>
                 </table>
               </div>
-              <p style="margin:8px 2px 0 2px;color:#94a3b8;font-size:10px;line-height:1.5;">Top Branch is ranked by Actual Sales (Generic + Branded − Discount from the daily reports). Top PA adds up every order a PA created across <strong>all</strong> drugstore branches this year (order totals), so covering shifts at another branch still counts — branches are listed biggest first. PA totals come from the orders themselves, so they can differ a little from the daily-report figures above.</p>
+              <p style="margin:8px 2px 0 2px;color:#94a3b8;font-size:10px;line-height:1.5;">Top Branch is ranked by Actual Sales (Generic + Branded − Discount from the daily reports). Top PA adds up every order a PA created across <strong>all</strong> drugstore branches this year (order totals), so covering shifts at another branch still counts — branches are listed biggest first. PA totals come from the orders themselves, so they can differ a little from the daily-report figures above. <strong>Quota</strong> uses the same rules as the Monthly shift table: a PA worked a day at a branch if they created 2+ orders there that day; that day's quota is the branch's daily generic quota (on multi-shift branches with 2 PAs that day: AM 40% / PM 60%; 3+ PAs that day has no split, so no quota — shown as "w/o quota"). <strong>Yearly Quota</strong> = the sum of the quotas for the days they actually worked, since the POS started this year. % of Quota compares their generic net (generic − discount) on those days. <strong>Days Worked</strong> = days they created 2+ orders at a drugstore branch. <strong>Days Hit Quota</strong> = days their generic net reached that day's quota, out of the days they worked that had a quota (bar = hit rate: green 75%+, amber 50%+, red below). Each branch's current daily quota is used for every day.</p>
               ` : ''}
               ` : ''}
 
