@@ -5,7 +5,7 @@ export async function GET(request: Request) {
   const { searchParams } = new URL(request.url);
   const type = (searchParams.get('type') || 'EOD').toUpperCase();
   const key = searchParams.get('key');
-  const monthParam = searchParams.get('month'); // optional "YYYY-MM" override (currently used by MONTHLY_EMAIL)
+  const monthParam = searchParams.get('month'); // optional "YYYY-MM" override (used by MONTHLY_EMAIL and DRUGSTORE_EMAIL_MONTHLY)
 
   if (key !== process.env.CRON_SECRET) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
@@ -344,7 +344,7 @@ export async function GET(request: Request) {
     });
 
     // 4. MESSAGE LOOP (Telegram only — skip for email-only types)
-    if (type !== 'DAILY_EMAIL' && type !== 'WEEKLY_EMAIL' && type !== 'MONTHLY_EMAIL' && type !== 'DRUGSTORE_EMAIL' && type !== 'DRUGSTORE_EMAIL_WEEKLY' && type !== 'YEARLY_EMAIL') {
+    if (type !== 'DAILY_EMAIL' && type !== 'WEEKLY_EMAIL' && type !== 'MONTHLY_EMAIL' && type !== 'DRUGSTORE_EMAIL' && type !== 'DRUGSTORE_EMAIL_WEEKLY' && type !== 'DRUGSTORE_EMAIL_MONTHLY' && type !== 'YEARLY_EMAIL') {
     for (const group of Object.values(orgGroups) as any[]) {
       let message = '';
       if (type === 'STOCK_ADVISORY') {
@@ -2446,8 +2446,22 @@ export async function GET(request: Request) {
 
       // Month range: the full PREVIOUS calendar month (report fires on the 1st, wrapping up the month that just ended) — PHT
       const todayDM = new Date(todayPHT);
-      const monthEndDate = new Date(todayDM.getFullYear(), todayDM.getMonth(), 0); // day 0 = last day of PREVIOUS month
-      const monthStartDate = new Date(monthEndDate.getFullYear(), monthEndDate.getMonth(), 1);
+      let monthEndDate = new Date(todayDM.getFullYear(), todayDM.getMonth(), 0); // day 0 = last day of PREVIOUS month
+      let monthStartDate = new Date(monthEndDate.getFullYear(), monthEndDate.getMonth(), 1);
+      // Optional ?month=YYYY-MM override (same as the office MONTHLY_EMAIL) — rerun a specific past month.
+      // A future month is ignored; the current month is clipped to today. No param = unchanged default above.
+      if (monthParam && /^\d{4}-\d{2}$/.test(monthParam)) {
+        const [yStr, mStr] = monthParam.split('-');
+        const y = Number(yStr);
+        const m = Number(mStr) - 1; // 0-indexed
+        const requestedStart = new Date(y, m, 1);
+        const todayCutoff = new Date(todayPHT + 'T00:00:00');
+        if (m >= 0 && m <= 11 && !isNaN(requestedStart.getTime()) && requestedStart <= todayCutoff) {
+          const requestedLastDay = new Date(y, m + 1, 0); // last calendar day of that month
+          monthStartDate = requestedStart;
+          monthEndDate = requestedLastDay > todayCutoff ? todayCutoff : requestedLastDay;
+        }
+      }
       const monthStart = monthStartDate.toISOString().split('T')[0];
       const monthEnd = monthEndDate.toISOString().split('T')[0];
       const monthLabel = monthStartDate.toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
