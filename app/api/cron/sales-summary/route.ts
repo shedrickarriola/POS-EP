@@ -20,6 +20,35 @@ export async function GET(request: Request) {
     const BOT_TOKEN = '8743953425:AAF2qLUU5aMK7SySJ9txxkEoda08GeP8kb8';
     const { Resend } = await import('resend');
     const resend = new Resend(process.env.RESEND_API_KEY!);
+
+    // ── Who input a payment ("Input By" column in the Daily / Weekly / Monthly payment tables) ──
+    // daily_payments.created_by can hold a profile id (like purchase_orders.created_by) or an email
+    // (like orders.created_by) — both resolve to the person's full name from profiles. An email with no
+    // profile shows as-is; an unmatched id shows "Unknown user"; nothing on file shows "—".
+    const paymentInputKey = (p: any): string | null => p?.created_by || p?.recorded_by || p?.encoded_by || null;
+    const buildPaymentInputByLookup = async (payments: any[]) => {
+      const keys = [...new Set((payments || []).map(paymentInputKey).filter(Boolean))] as string[];
+      const names = new Map<string, string>();
+      const ids = keys.filter((k) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(k));
+      const emails = keys.filter((k) => k.includes('@'));
+      if (ids.length > 0) {
+        const { data: idProfiles } = await supabaseAdmin.from('profiles').select('id, full_name').in('id', ids);
+        (idProfiles || []).forEach((pr: any) => {
+          if (pr.id && pr.full_name) names.set(pr.id, pr.full_name.trim());
+        });
+      }
+      if (emails.length > 0) {
+        const { data: emailProfiles } = await supabaseAdmin.from('profiles').select('email, full_name').in('email', emails);
+        (emailProfiles || []).forEach((pr: any) => {
+          if (pr.email && pr.full_name) names.set(pr.email, pr.full_name.trim());
+        });
+      }
+      return (p: any): string => {
+        const k = paymentInputKey(p);
+        if (!k) return '—';
+        return names.get(k) || (k.includes('@') ? k : ids.includes(k) ? 'Unknown user' : k);
+      };
+    };
     // Get reliable PHT date for today
     const { data: todayPHT, error: dateError } = await supabaseAdmin.rpc(
       'get_current_pht_date'
@@ -591,6 +620,7 @@ export async function GET(request: Request) {
               paymentsError
             );
           }
+          const paymentInputBy = await buildPaymentInputByLookup(allPaymentsRaw || []);
 
           const { data: expenses } = await supabaseAdmin
             .from('daily_expenses')
@@ -805,6 +835,12 @@ export async function GET(request: Request) {
             if (method === 'CHEQUE') return !p.cheque_date || String(p.cheque_date).slice(0, 10) <= reportDate;
             return false;
           };
+          // OFFICE (branch) quota counts CASH and ONLINE only — no cheques at all, dated or not.
+          // (Agents above still count CASH, ONLINE and DATED cheques for their own incentive.)
+          const isOfficeQuotaCountableToday = (p: any) => {
+            const method = (p.payment_method || 'CASH').toUpperCase();
+            return method === 'CASH' || method === 'ONLINE';
+          };
           const genNetOfPayment = (p: any) => {
             const ord = p.orders || {};
             const oGen = Number(ord.generic_amt || 0);
@@ -813,14 +849,14 @@ export async function GET(request: Request) {
             const oNet = oGen + oBrd - oDisc;
             return p.orders && oNet > 0 ? Number(p.amount || 0) * ((oGen - oDisc) / oNet) : 0;
           };
-          const agentTodayMap = new Map<string, { name: string; counted: number; pdc: number; pdcFull: number; collected: number }>();
+          const agentTodayMap = new Map<string, { name: string; counted: number; officeCounted: number; pdc: number; pdcFull: number; collected: number }>();
           (allPaymentsRaw || [])
             .filter((p: any) => !isOfficePayment(p))
             .forEach((p: any) => {
               const display = (p.orders?.agent || 'MAIN OFFICE').trim();
               const key = display.toUpperCase();
               if (!agentTodayMap.has(key))
-                agentTodayMap.set(key, { name: dailyQuotaMap.get(key)?.name || display, counted: 0, pdc: 0, pdcFull: 0, collected: 0 });
+                agentTodayMap.set(key, { name: dailyQuotaMap.get(key)?.name || display, counted: 0, officeCounted: 0, pdc: 0, pdcFull: 0, collected: 0 });
               const e = agentTodayMap.get(key)!;
               if (isPostDatedCheque(p)) {
                 // PDC: not included in Collected or the quota — tracked separately
@@ -830,6 +866,7 @@ export async function GET(request: Request) {
               }
               e.collected += Number(p.amount || 0);
               if (isQuotaCountableToday(p)) e.counted += genNetOfPayment(p);
+              if (isOfficeQuotaCountableToday(p)) e.officeCounted += genNetOfPayment(p);
             });
           const agentQuotaTodayRows = Array.from(agentTodayMap.entries())
             .map(([key, v]) => {
@@ -838,10 +875,10 @@ export async function GET(request: Request) {
               return { ...v, dailyQuota, hit, earned: hit ? OFFICE_DAILY_INCENTIVE : 0 };
             })
             .sort((a, b) => b.counted - a.counted);
-          // Office (branch) quota: everyone's counted generic-net collections combined vs the branch's
-          // daily_generic_quota. Same ₱200/day incentive, Mon–Sat only.
+          // Office (branch) quota: everyone's generic-net CASH + ONLINE collections combined vs the branch's
+          // daily_generic_quota (cheques don't count for the office). Same ₱200/day incentive, Mon–Sat only.
           const officeDailyQuotaToday = Number(b.daily_generic_quota || 0);
-          const officeCountedToday = agentQuotaTodayRows.reduce((s, r) => s + r.counted, 0);
+          const officeCountedToday = agentQuotaTodayRows.reduce((s, r) => s + r.officeCounted, 0);
           const officeHitToday = isWorkingDayToday && officeDailyQuotaToday > 0 && officeCountedToday >= officeDailyQuotaToday;
           const officeQuotaToday = {
             name: '🏢 OFFICE (branch)',
@@ -1111,7 +1148,7 @@ export async function GET(request: Request) {
                       </tbody>
                     </table>
                   </div>
-                  <p style="margin:8px 2px 0 2px;color:#94a3b8;font-size:10px;line-height:1.5;">Counts only the generic-net part of today's collections (generic − discount; branded never counts). Cash, online and dated cheques count; post-dated cheques don't. Office accounts and payments with no linked SO are excluded. Agent daily quota = weekly quota ÷ 6 (Mon–Sat). <strong>OFFICE</strong> row = everyone's counted generic net combined vs the branch's daily generic quota (Mon–Sat). The ₱${OFFICE_DAILY_INCENTIVE} is paid out with the Saturday Weekly Report.</p>
+                  <p style="margin:8px 2px 0 2px;color:#94a3b8;font-size:10px;line-height:1.5;">Counts only the generic-net part of today's collections (generic − discount; branded never counts). Cash, online and dated cheques count; post-dated cheques don't. Office accounts and payments with no linked SO are excluded. Agent daily quota = weekly quota ÷ 6 (Mon–Sat). <strong>OFFICE</strong> row = everyone's generic-net <strong>cash + online</strong> collections combined vs the branch's daily generic quota (Mon–Sat) — cheques don't count for the office, only for agents. The ₱${OFFICE_DAILY_INCENTIVE} is paid out with the Saturday Weekly Report.</p>
                 </div>
                 `
                     : ''
@@ -1124,7 +1161,7 @@ export async function GET(request: Request) {
                     <span style="font-size:11px;font-weight:800;letter-spacing:3px;color:#64748b;text-transform:uppercase;">Daily Sales Table</span>
                   </div>
                   <div style="overflow-x:auto;border-radius:10px;border:1px solid #e2e8f0;">
-                    <table style="width:100%;border-collapse:collapse;font-size:11.5px;min-width:600px;">
+                    <table style="width:100%;border-collapse:collapse;font-size:11.5px;min-width:680px;">
                       <thead>
                         <tr style="background:#1e293b;color:#94a3b8;text-align:left;">
                           <th style="padding:10px 10px;font-weight:700;letter-spacing:1px;text-transform:uppercase;font-size:10px;">Order Date</th>
@@ -1137,6 +1174,7 @@ export async function GET(request: Request) {
                           <th style="padding:10px 10px;font-weight:700;letter-spacing:1px;text-transform:uppercase;font-size:10px;">Chq Date</th>
                           <th style="padding:10px 10px;font-weight:700;letter-spacing:1px;text-transform:uppercase;font-size:10px;">Del Date</th>
                           <th style="padding:10px 10px;font-weight:700;letter-spacing:1px;text-transform:uppercase;font-size:10px;text-align:right;">Total</th>
+                          <th style="padding:10px 10px;font-weight:700;letter-spacing:1px;text-transform:uppercase;font-size:10px;">Input By</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -1181,6 +1219,7 @@ export async function GET(request: Request) {
                               <td style="padding:9px 10px;text-align:right;font-weight:700;color:#111827;">₱${Number(
                                 p.amount || 0
                               ).toLocaleString()}</td>
+                              <td style="padding:9px 10px;color:#475569;font-size:11px;white-space:nowrap;">${paymentInputBy(p)}</td>
                             </tr>
                           `;
                           })
@@ -1208,6 +1247,7 @@ export async function GET(request: Request) {
                           <th style="padding:9px 10px;font-weight:700;color:#92400e;font-size:10px;letter-spacing:1px;text-transform:uppercase;">Method</th>
                           <th style="padding:9px 10px;font-weight:700;color:#92400e;font-size:10px;letter-spacing:1px;text-transform:uppercase;">PR#</th>
                           <th style="padding:9px 10px;font-weight:700;color:#92400e;font-size:10px;letter-spacing:1px;text-transform:uppercase;">Notes</th>
+                          <th style="padding:9px 10px;font-weight:700;color:#92400e;font-size:10px;letter-spacing:1px;text-transform:uppercase;">Input By</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -1232,6 +1272,7 @@ export async function GET(request: Request) {
                             <td style="padding:9px 10px;color:#6b7280;">${
                               p.notes || '—'
                             }</td>
+                            <td style="padding:9px 10px;color:#475569;font-size:11px;white-space:nowrap;">${paymentInputBy(p)}</td>
                           </tr>
                         `
                           )
@@ -1264,6 +1305,7 @@ export async function GET(request: Request) {
                           <th style="padding:9px 10px;font-weight:700;color:#fff;font-size:10px;letter-spacing:1px;text-transform:uppercase;text-align:right;">Amount</th>
                           <th style="padding:9px 10px;font-weight:700;color:#fff;font-size:10px;letter-spacing:1px;text-transform:uppercase;">Method</th>
                           <th style="padding:9px 10px;font-weight:700;color:#fff;font-size:10px;letter-spacing:1px;text-transform:uppercase;">Reference / Notes</th>
+                          <th style="padding:9px 10px;font-weight:700;color:#fff;font-size:10px;letter-spacing:1px;text-transform:uppercase;">Input By</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -1293,6 +1335,7 @@ export async function GET(request: Request) {
                               <td style="padding:9px 10px;color:#475569;">${
                                 p.notes || '—'
                               }</td>
+                              <td style="padding:9px 10px;color:#475569;font-size:11px;white-space:nowrap;">${paymentInputBy(p)}</td>
                             </tr>
                           `;
                           })
@@ -3060,9 +3103,9 @@ export async function GET(request: Request) {
             supabaseAdmin
               .from('daily_payments')
               .select(
+                // * = every payment column (incl. created_by for "Input By") without failing if a column is renamed
                 `
-                id, amount, payment_method, report_date, order_id, cheque_date,
-                customer_name, pr_number, notes,
+                *,
                 orders ( id, order_number, dr_number, client_name, agent, generic_amt, branded_amt, discount_total, total_amount )
               `
               )
@@ -3394,11 +3437,20 @@ export async function GET(request: Request) {
             })
             .sort((a, b) => b.weekNet - a.weekNet);
 
-          // Office (branch) quota: everyone's counted generic-net collections combined vs the branch's
-          // daily_generic_quota. Weekly quota = daily × 6 (Mon–Sat). Same ₱200/day + ₱500/week.
+          // Office (branch) quota: everyone's generic-net CASH + ONLINE collections combined vs the branch's
+          // daily_generic_quota — cheques (dated or not) don't count for the office, only for agents.
+          // Weekly quota = daily × 6 (Mon–Sat). Same ₱200/day + ₱500/week.
           const officeDailyQuota = Number(b.daily_generic_quota || 0);
           const officeWeeklyQuota = officeDailyQuota * 6;
-          const officeDays = weekDates.map((_, di) => quotaCheckRows.reduce((s, r) => s + r.days[di], 0));
+          const isOfficeQuotaCountable = (p: any) => {
+            const method = (p.payment_method || 'CASH').toUpperCase();
+            return method === 'CASH' || method === 'ONLINE';
+          };
+          const officeDays = weekDates.map((ds) =>
+            (paymentsData || [])
+              .filter((p: any) => !isOfficePayment(p) && p.report_date === ds && isOfficeQuotaCountable(p))
+              .reduce((s: number, p: any) => s + rawGenNet(p), 0)
+          );
           const officeDayHits = officeDays.map(
             (net, di) => officeDailyQuota > 0 && isWorkingDay(weekDates[di]) && net >= officeDailyQuota
           );
@@ -3498,6 +3550,7 @@ export async function GET(request: Request) {
                 (b.orders as any)?.client_name || b.customer_name || ''
               )
             );
+          const paymentInputByW = await buildPaymentInputByLookup(onlinePayments);
 
           // ── Client rows ──
           const clientSalesMap = new Map<
@@ -4010,7 +4063,7 @@ export async function GET(request: Request) {
                   </tbody>
                 </table>
               </div>
-              <p style="margin:-2px 2px 28px 2px; color:#64748b; font-size:10px; line-height:1.5;">Quota basis = <strong>COLLECTIONS</strong>, generic net only: each payment counts only for its generic − discount share of the linked SO (branded never counts, the whole discount is treated as generic discount; payments with no linked SO don't count). <strong>CASH, ONLINE and DATED cheques count</strong> — a cheque counts when its cheque date is on/before the day it was collected; post-dated cheques (PDC) don't count and are listed in amber as "not counted". Collections are dated by report date. Office accounts are excluded. Sales are not used for incentives. Agent daily quota = agent_weekly_quota ÷ 6 working days (Mon–Sat). <strong>OFFICE</strong> row = everyone's counted generic net combined vs the branch's daily generic quota (weekly = daily × 6), same ₱200/day and ₱500/week. Sunday has no daily quota, but Sunday collections still count toward the week. Payout: +₱${OFFICE_DAILY_INCENTIVE} for each Mon–Sat day hit (green ✓), +₱${OFFICE_WEEKLY_INCENTIVE} if the week's generic-net collections meet the weekly quota. They stack, and the ₱1,000 monthly bonus is checked in the Monthly Report. "—" = no quota set for that agent.</p>
+              <p style="margin:-2px 2px 28px 2px; color:#64748b; font-size:10px; line-height:1.5;">Quota basis = <strong>COLLECTIONS</strong>, generic net only: each payment counts only for its generic − discount share of the linked SO (branded never counts, the whole discount is treated as generic discount; payments with no linked SO don't count). <strong>CASH, ONLINE and DATED cheques count</strong> — a cheque counts when its cheque date is on/before the day it was collected; post-dated cheques (PDC) don't count and are listed in amber as "not counted". Collections are dated by report date. Office accounts are excluded. Sales are not used for incentives. Agent daily quota = agent_weekly_quota ÷ 6 working days (Mon–Sat). <strong>OFFICE</strong> row = everyone's generic-net <strong>cash + online</strong> collections combined vs the branch's daily generic quota (weekly = daily × 6) — cheques don't count for the office, only for agents — same ₱200/day and ₱500/week. Sunday has no daily quota, but Sunday collections still count toward the week. Payout: +₱${OFFICE_DAILY_INCENTIVE} for each Mon–Sat day hit (green ✓), +₱${OFFICE_WEEKLY_INCENTIVE} if the week's generic-net collections meet the weekly quota. They stack, and the ₱1,000 monthly bonus is checked in the Monthly Report. "—" = no quota set for that agent.</p>
               ` : ''}
 
               <!-- AGENT COLLECTIONS -->
@@ -4139,6 +4192,7 @@ export async function GET(request: Request) {
                       <th ${thL}>PR#</th>
                       <th ${thR}>Amount</th>
                       <th ${thL}>Reference / Notes</th>
+                      <th ${thL}>Input By</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -4168,6 +4222,7 @@ export async function GET(request: Request) {
                         <td ${tdL} style="padding:8px 12px; color:#7dd3fc; font-size:12px;">${
                           p.notes?.trim() || '—'
                         }</td>
+                        <td ${tdL} style="padding:8px 12px; color:#cbd5e1; font-size:12px; white-space:nowrap;">${paymentInputByW(p)}</td>
                       </tr>`;
                       })
                       .join('')}
@@ -4179,6 +4234,7 @@ export async function GET(request: Request) {
                         0
                       )
                     )}</td>
+                      <td></td>
                       <td></td>
                     </tr>
                   </tbody>
@@ -4446,10 +4502,9 @@ export async function GET(request: Request) {
             supabaseAdmin
               .from('daily_payments')
               .select(`
-                id, amount, payment_method, report_date, order_id, cheque_date,
-                customer_name, pr_number, notes,
+                *,
                 orders ( id, order_number, dr_number, client_name, agent, generic_amt, branded_amt, discount_total, total_amount )
-              `)
+              `) // * = every payment column (incl. created_by for "Input By") without failing if a column is renamed
               .eq('branch_id', b.id)
               .in('report_date', monthDates),
 
@@ -4793,13 +4848,20 @@ export async function GET(request: Request) {
             .filter((r) => r.monthNet !== 0 || r.weeks.some((w) => w.weekNet !== 0) || r.excludedPdcFull > 0)
             .sort((a, b) => b.monthNet - a.monthNet);
 
-          // Office (branch) quota: everyone's counted generic-net collections combined vs the branch's
-          // daily_generic_quota. Weekly = daily × 6, monthly = daily × Mon–Sat days. ₱200 / ₱500 / ₱1,000.
+          // Office (branch) quota: everyone's generic-net CASH + ONLINE collections combined vs the branch's
+          // daily_generic_quota — cheques (dated or not) don't count for the office, only for agents.
+          // Weekly = daily × 6, monthly = daily × Mon–Sat days. ₱200 / ₱500 / ₱1,000.
+          const isOfficeQuotaCountable = (p: any) => {
+            const method = (p.payment_method || 'CASH').toUpperCase();
+            return method === 'CASH' || method === 'ONLINE';
+          };
           const officeByDate = new Map<string, number>();
+          (paymentsDataWide || [])
+            .filter((p: any) => !isOfficePayment(p) && isOfficeQuotaCountable(p))
+            .forEach((p: any) => officeByDate.set(p.report_date, (officeByDate.get(p.report_date) || 0) + rawGenNet(p)));
           let officePdc = 0;
           let officePdcFull = 0;
           agentNetByDate.forEach((v) => {
-            v.byDate.forEach((n, ds) => officeByDate.set(ds, (officeByDate.get(ds) || 0) + n));
             officePdc += v.pdc;
             officePdcFull += v.pdcFull;
           });
@@ -4850,6 +4912,7 @@ export async function GET(request: Request) {
                 (b.orders as any)?.client_name || b.customer_name || ''
               )
             );
+          const paymentInputByM = await buildPaymentInputByLookup(onlinePayments);
 
           // ── Client rows ──
           const clientSalesMap = new Map<string, { total: number; agent: string }>();
@@ -5304,7 +5367,7 @@ export async function GET(request: Request) {
                   </tbody>
                 </table>
               </div>
-              <p style="margin:-2px 2px 28px 2px; color:#64748b; font-size:10px; line-height:1.5;">Quota basis = <strong>COLLECTIONS</strong>, generic net only: each payment counts only for its generic − discount share of the linked SO (branded never counts, the whole discount is treated as generic discount; payments with no linked SO don't count). <strong>CASH, ONLINE and DATED cheques count</strong> — a cheque counts when its cheque date is on/before the day it was collected; post-dated cheques (PDC) don't count and are listed in amber as "not counted". Collections are dated by report date, office accounts excluded. Sales are not used for incentives. Agent daily quota = agent_weekly_quota ÷ 6 (Mon–Sat). Monthly quota = daily quota × ${workingDaysInMonth} working days. <strong>OFFICE</strong> row = everyone's counted generic net combined vs the branch's daily generic quota (weekly = daily × 6, monthly = daily × ${workingDaysInMonth}), same ₱200 / ₱500 / ₱1,000. Payout: +₱${OFFICE_DAILY_INCENTIVE} per Mon–Sat day hit, +₱${OFFICE_WEEKLY_INCENTIVE} per week hit, +₱${OFFICE_MONTHLY_INCENTIVE} if the month is hit. They all stack. <strong>Daily ₱ and Weekly ₱ were already listed in this month's Saturday Weekly Reports</strong> (weeks whose Saturday falls in ${monthLabel}, each judged on its full Sun–Sat week); only <strong>Monthly ₱</strong> is new here. A week ending next month shows "paid next month" and is counted there. Each week cell shows this month's slice of generic-net collections, with "(x/7)" and the full-week total for a split week.</p>
+              <p style="margin:-2px 2px 28px 2px; color:#64748b; font-size:10px; line-height:1.5;">Quota basis = <strong>COLLECTIONS</strong>, generic net only: each payment counts only for its generic − discount share of the linked SO (branded never counts, the whole discount is treated as generic discount; payments with no linked SO don't count). <strong>CASH, ONLINE and DATED cheques count</strong> — a cheque counts when its cheque date is on/before the day it was collected; post-dated cheques (PDC) don't count and are listed in amber as "not counted". Collections are dated by report date, office accounts excluded. Sales are not used for incentives. Agent daily quota = agent_weekly_quota ÷ 6 (Mon–Sat). Monthly quota = daily quota × ${workingDaysInMonth} working days. <strong>OFFICE</strong> row = everyone's generic-net <strong>cash + online</strong> collections combined vs the branch's daily generic quota (weekly = daily × 6, monthly = daily × ${workingDaysInMonth}) — cheques don't count for the office, only for agents — same ₱200 / ₱500 / ₱1,000. Payout: +₱${OFFICE_DAILY_INCENTIVE} per Mon–Sat day hit, +₱${OFFICE_WEEKLY_INCENTIVE} per week hit, +₱${OFFICE_MONTHLY_INCENTIVE} if the month is hit. They all stack. <strong>Daily ₱ and Weekly ₱ were already listed in this month's Saturday Weekly Reports</strong> (weeks whose Saturday falls in ${monthLabel}, each judged on its full Sun–Sat week); only <strong>Monthly ₱</strong> is new here. A week ending next month shows "paid next month" and is counted there. Each week cell shows this month's slice of generic-net collections, with "(x/7)" and the full-week total for a split week.</p>
               ` : ''}
 
               <!-- AGENT COLLECTIONS -->
@@ -5384,6 +5447,7 @@ export async function GET(request: Request) {
                       <th ${thL}>PR#</th>
                       <th ${thR}>Amount</th>
                       <th ${thL}>Reference / Notes</th>
+                      <th ${thL}>Input By</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -5398,11 +5462,13 @@ export async function GET(request: Request) {
                         <td ${tdL} style="padding:8px 12px; font-family:monospace; color:#fcd34d;">${p.pr_number || order.pr_number || '—'}</td>
                         <td ${tdR} style="padding:8px 12px; text-align:right; font-family:monospace; color:#38bdf8; font-weight:900;">${fmt(Number(p.amount || 0))}</td>
                         <td ${tdL} style="padding:8px 12px; color:#7dd3fc; font-size:12px;">${p.notes?.trim() || '—'}</td>
+                        <td ${tdL} style="padding:8px 12px; color:#cbd5e1; font-size:12px; white-space:nowrap;">${paymentInputByM(p)}</td>
                       </tr>`;
                     }).join('')}
                     <tr style="background:#1e293b; border-top:2px solid #475569;">
                       <td colspan="5" ${tdL} style="padding:10px 12px; font-weight:900; color:#38bdf8; font-size:11px; text-transform:uppercase; letter-spacing:1px;">TOTAL ONLINE</td>
                       <td ${tdR} style="padding:10px 12px; text-align:right; font-family:monospace; color:#38bdf8; font-weight:900;">${fmt(onlinePayments.reduce((s: number, p: any) => s + Number(p.amount || 0), 0))}</td>
+                      <td></td>
                       <td></td>
                     </tr>
                   </tbody>
