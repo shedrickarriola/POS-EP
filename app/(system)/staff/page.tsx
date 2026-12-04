@@ -265,6 +265,10 @@ export default function StaffDashboard() {
   const [dailyReceivables, setDailyReceivables] = useState<any[]>([]);
   const [dailyReceivablesLoading, setDailyReceivablesLoading] = useState(false);
   // 'main' = regular clients (counted in totals); 'others' = office accounts
+  // CASH / ONLINE / CHEQUE buttons filter the Daily Receivables list; ALL = everything
+  const [receivablesMethodFilter, setReceivablesMethodFilter] = useState<
+    'ALL' | 'CASH' | 'ONLINE' | 'CHEQUE'
+  >('ALL');
   const [receivablesView, setReceivablesView] = useState<'main' | 'others'>(
     'main'
   );
@@ -278,7 +282,7 @@ export default function StaffDashboard() {
   const [receivablesSort, setReceivablesSort] = useState<{
     key: string;
     dir: 'asc' | 'desc';
-  }>({ key: 'method', dir: 'asc' });
+  }>({ key: 'client', dir: 'asc' });
 
   // === NEW: Collection Payment Modal ===
   const [showCollectionModal, setShowCollectionModal] = useState(false);
@@ -2207,7 +2211,7 @@ export default function StaffDashboard() {
       id, amount, payment_method, cheque_date, pr_number, customer_name,
       notes, created_at, report_date, created_by, order_id,
       checked_by, checked_at,
-      orders ( order_number, client_name )
+      orders ( order_number, client_name, total_amount, remaining_balance )
     `;
     setDailyReceivablesLoading(true);
     try {
@@ -2228,12 +2232,58 @@ export default function StaffDashboard() {
       if (cashOnline.error) throw cashOnline.error;
       if (cheques.error) throw cheques.error;
 
+      // Today's RETURNS (daily_returns) — shown inside the client's group so a
+      // payment that had a return deducted makes sense. Not counted in totals.
+      let returnRows: any[] = [];
+      const { data: returnsData, error: returnsError } = await supabase
+        .from('daily_returns')
+        .select(
+          'id, report_date, customer_name, order_id, order_number, amount, notes, created_at, created_by, checked_by, checked_at'
+        )
+        .eq('branch_id', branchId)
+        .eq('report_date', today);
+      if (returnsError) {
+        console.warn('daily_returns load warning:', returnsError);
+      } else if (returnsData && returnsData.length) {
+        // Use the order's client_name when linked, so it groups with payments
+        const orderIds = [
+          ...new Set(returnsData.map((r: any) => r.order_id).filter(Boolean)),
+        ];
+        const orderMap: Record<string, any> = {};
+        if (orderIds.length) {
+          const { data: retOrders } = await supabase
+            .from('orders')
+            .select('id, order_number, client_name')
+            .in('id', orderIds);
+          (retOrders || []).forEach((o: any) => {
+            orderMap[o.id] = o;
+          });
+        }
+        returnRows = returnsData.map((r: any) => {
+          const o = r.order_id ? orderMap[r.order_id] : null;
+          return {
+            ...r,
+            _kind: 'RETURN',
+            payment_method: 'RETURN',
+            orders: {
+              order_number: o?.order_number || r.order_number || null,
+              client_name: o?.client_name || r.customer_name || null,
+            },
+          };
+        });
+      }
+
       const methodOrder: Record<string, number> = {
         CASH: 0,
         ONLINE: 1,
         CHEQUE: 2,
+        RETURN: 3,
       };
-      const rows = [...(cashOnline.data || []), ...(cheques.data || [])].sort(
+      const rows = [
+        ...(cashOnline.data || []),
+        ...(cheques.data || []),
+        ...returnRows,
+      ].sort(
         (a: any, b: any) =>
           (methodOrder[a.payment_method] ?? 9) -
             (methodOrder[b.payment_method] ?? 9) ||
@@ -2260,7 +2310,7 @@ export default function StaffDashboard() {
     setCheckingReceivableId(payment.id);
     try {
       const { error } = await supabase
-        .from('daily_payments')
+        .from(payment._kind === 'RETURN' ? 'daily_returns' : 'daily_payments')
         .update({ checked_by: checker, checked_at: checkedAt })
         .eq('id', payment.id);
       if (error) throw error;
@@ -2295,7 +2345,7 @@ export default function StaffDashboard() {
     setCheckingReceivableId(payment.id);
     try {
       const { data: undone, error } = await supabase
-        .from('daily_payments')
+        .from(payment._kind === 'RETURN' ? 'daily_returns' : 'daily_payments')
         .update({ checked_by: null, checked_at: null })
         .eq('id', payment.id)
         .eq('checked_by', me) // only clears it if it's still your check
@@ -5366,8 +5416,39 @@ export default function StaffDashboard() {
                 const otherRows = dailyReceivables.filter(
                   (p: any) => p.is_office_account
                 );
-                const viewRows =
+                const viewRowsAllMethods =
                   receivablesView === 'others' ? otherRows : mainRows;
+                const clientKeyOf = (p: any) =>
+                  String(
+                    p.orders?.client_name || p.customer_name || 'LEGACY PAYMENT'
+                  )
+                    .trim()
+                    .toUpperCase();
+                // CASH / ONLINE / CHEQUE: that method's payments, plus returns
+                // of the clients shown (so the deduction stays visible)
+                const filteredPayments = viewRowsAllMethods.filter(
+                  (p: any) => p.payment_method === receivablesMethodFilter
+                );
+                const filteredClients = new Set(
+                  filteredPayments.map((p: any) => clientKeyOf(p))
+                );
+                const viewRows =
+                  receivablesMethodFilter === 'ALL'
+                    ? viewRowsAllMethods
+                    : [
+                        ...filteredPayments,
+                        ...viewRowsAllMethods.filter(
+                          (p: any) =>
+                            p._kind === 'RETURN' &&
+                            filteredClients.has(clientKeyOf(p))
+                        ),
+                      ];
+                const methodChipClass = (active: boolean) =>
+                  `px-3 py-1 rounded-xl border text-[11px] font-black whitespace-nowrap transition-colors ${
+                    active
+                      ? 'bg-slate-800 border-amber-400'
+                      : 'bg-slate-950 border-white/10 hover:border-white/30'
+                  }`;
                 const othersTotal = otherRows.reduce(
                   (s: number, p: any) => s + Number(p.amount || 0),
                   0
@@ -5388,6 +5469,7 @@ export default function StaffDashboard() {
                   CASH: 'text-emerald-400',
                   ONLINE: 'text-sky-400',
                   CHEQUE: 'text-purple-400',
+                  RETURN: 'text-red-400',
                 };
 
                 // ---- Sorting (click a column header; click again to flip) ----
@@ -5395,6 +5477,7 @@ export default function StaffDashboard() {
                   CASH: 0,
                   ONLINE: 1,
                   CHEQUE: 2,
+                  RETURN: 3,
                 };
                 const sortValue = (p: any): string | number => {
                   switch (receivablesSort.key) {
@@ -5422,6 +5505,14 @@ export default function StaffDashboard() {
                       return p.created_at || '';
                     case 'amount':
                       return Number(p.amount || 0);
+                    case 'order_total':
+                      return p._kind === 'RETURN'
+                        ? -1
+                        : Number(p.orders?.total_amount ?? -1);
+                    case 'balance':
+                      return p._kind === 'RETURN'
+                        ? -1
+                        : Number(p.orders?.remaining_balance ?? -1);
                     default:
                       return 0;
                   }
@@ -5444,9 +5535,9 @@ export default function StaffDashboard() {
                     );
                   }
                 );
-                // ---- Group by client name. Groups are always A→Z by client;
-                // sorting by Amount orders groups by client subtotal instead.
-                // The column sort applies to the payments inside each group. ----
+                // ---- Group by client name. Clients are always A→Z, except when
+                // sorting by Amount / Total (clients ordered by their total).
+                // Other column sorts apply to the payments inside each client. ----
                 const groupMap = new Map<
                   string,
                   {
@@ -5455,6 +5546,11 @@ export default function StaffDashboard() {
                     rows: any[];
                     total: number;
                     byMethod: Record<string, number>;
+                    paymentCount: number;
+                    returnsTotal: number;
+                    seenOrders: Set<string>;
+                    ordersTotal: number;
+                    balanceTotal: number;
                   }
                 >();
                 sortedReceivables.forEach((p: any) => {
@@ -5468,22 +5564,48 @@ export default function StaffDashboard() {
                       rows: [],
                       total: 0,
                       byMethod: {},
+                      paymentCount: 0,
+                      returnsTotal: 0,
+                      seenOrders: new Set<string>(),
+                      ordersTotal: 0,
+                      balanceTotal: 0,
                     });
                   const g = groupMap.get(key)!;
                   const amt = Number(p.amount || 0);
                   g.rows.push(p);
+                  if (p._kind === 'RETURN') {
+                    // Returns are shown for reference only — NOT in totals
+                    g.returnsTotal += amt;
+                    return;
+                  }
+                  g.paymentCount += 1;
                   g.total += amt;
+                  // Tally: Order Total − Return − Paid = Balance. Each order is
+                  // counted once, even if it got 2 payments today.
+                  if (p.order_id && !g.seenOrders.has(p.order_id)) {
+                    g.seenOrders.add(p.order_id);
+                    g.ordersTotal += Number(p.orders?.total_amount || 0);
+                    g.balanceTotal += Number(p.orders?.remaining_balance || 0);
+                  }
                   g.byMethod[p.payment_method] =
                     (g.byMethod[p.payment_method] || 0) + amt;
                 });
                 const receivableGroups = Array.from(groupMap.values());
-                receivableGroups.sort((a, b) =>
-                  receivablesSort.key === 'amount'
-                    ? receivablesSort.dir === 'asc'
-                      ? a.total - b.total
-                      : b.total - a.total
-                    : a.name.localeCompare(b.name)
-                );
+                receivableGroups.sort((a, b) => {
+                  // Number columns order the clients by their tally figure
+                  const tallyOf: Record<string, (g: any) => number> = {
+                    amount: (g) => g.total,
+                    order_total: (g) => g.ordersTotal,
+                    balance: (g) => g.balanceTotal,
+                  };
+                  const pick = tallyOf[receivablesSort.key];
+                  if (pick) {
+                    const diff = pick(a) - pick(b);
+                    if (diff !== 0)
+                      return receivablesSort.dir === 'asc' ? diff : -diff;
+                  }
+                  return a.name.localeCompare(b.name);
+                });
                 const sortHeaders: Array<{
                   key: string;
                   label: string;
@@ -5496,7 +5618,9 @@ export default function StaffDashboard() {
                   { key: 'created_by', label: 'Input By' },
                   { key: 'checked_by', label: 'Checked By' },
                   { key: 'recorded', label: 'Recorded' },
-                  { key: 'amount', label: 'Amount', right: true },
+                  { key: 'order_total', label: 'Order Total', right: true },
+                  { key: 'amount', label: 'Amount / Total', right: true },
+                  { key: 'balance', label: 'Balance', right: true },
                 ];
                 // Cheques dated today but INPUT on an earlier day
                 const oldCheques = viewRows.filter(
@@ -5513,12 +5637,20 @@ export default function StaffDashboard() {
                   (p: any) => !!p.checked_by
                 ).length;
                 const toggleReceivablesSort = (key: string) =>
-                  setReceivablesSort((prev) =>
-                    prev.key === key
-                      ? { key, dir: prev.dir === 'asc' ? 'desc' : 'asc' }
-                      : // Amount starts biggest-first; everything else A→Z
-                        { key, dir: key === 'amount' ? 'desc' : 'asc' }
-                  );
+                  setReceivablesSort((prev) => {
+                    // Amount starts biggest-first; everything else A→Z
+                    const firstDir =
+                      key === 'amount' ||
+                      key === 'order_total' ||
+                      key === 'balance'
+                        ? 'desc'
+                        : 'asc';
+                    if (prev.key !== key) return { key, dir: firstDir };
+                    // 2nd click flips; 3rd click goes back to clients A→Z
+                    if (prev.dir === firstDir)
+                      return { key, dir: firstDir === 'asc' ? 'desc' : 'asc' };
+                    return { key: 'client', dir: 'asc' };
+                  });
 
                 return (
                   <div className="mt-6 bg-slate-900/40 border border-emerald-500/30 rounded-3xl p-4">
@@ -5535,18 +5667,52 @@ export default function StaffDashboard() {
                         )}
                       </h4>
                       <div className="flex flex-wrap items-center gap-2 text-[11px] font-black">
-                        <span className="px-3 py-1 rounded-xl bg-slate-950 border border-white/10">
+                        <button
+                          onClick={() => {
+                            // ALL = every payment, clients A→Z
+                            setReceivablesMethodFilter('ALL');
+                            setReceivablesSort({ key: 'client', dir: 'asc' });
+                          }}
+                          className={methodChipClass(
+                            receivablesMethodFilter === 'ALL'
+                          )}
+                        >
+                          <span className="text-amber-400">ALL</span>{' '}
+                          <span className="text-white">
+                            {
+                              viewRowsAllMethods.filter(
+                                (p: any) => p._kind !== 'RETURN'
+                              ).length
+                            }
+                          </span>
+                        </button>
+                        <button
+                          onClick={() => setReceivablesMethodFilter('CASH')}
+                          className={methodChipClass(
+                            receivablesMethodFilter === 'CASH'
+                          )}
+                        >
                           <span className="text-emerald-400">CASH</span>{' '}
                           <span className="text-white">{peso(cashTotal)}</span>
-                        </span>
-                        <span className="px-3 py-1 rounded-xl bg-slate-950 border border-white/10">
+                        </button>
+                        <button
+                          onClick={() => setReceivablesMethodFilter('ONLINE')}
+                          className={methodChipClass(
+                            receivablesMethodFilter === 'ONLINE'
+                          )}
+                        >
                           <span className="text-sky-400">ONLINE</span>{' '}
                           <span className="text-white">{peso(onlineTotal)}</span>
-                        </span>
-                        <span className="px-3 py-1 rounded-xl bg-slate-950 border border-white/10">
+                        </button>
+                        <button
+                          onClick={() => setReceivablesMethodFilter('CHEQUE')}
+                          className={methodChipClass(
+                            receivablesMethodFilter === 'CHEQUE'
+                          )}
+                        >
                           <span className="text-purple-400">CHEQUE</span>{' '}
                           <span className="text-white">{peso(chequeTotal)}</span>
-                        </span>
+                        </button>
                         <span className="px-3 py-1 rounded-xl bg-slate-950 border border-white/10">
                           <span className="text-slate-400">CHECKED</span>{' '}
                           <span
@@ -5650,13 +5816,15 @@ export default function StaffDashboard() {
                           {viewRows.length === 0 ? (
                             <tr>
                               <td
-                                colSpan={8}
+                                colSpan={10}
                                 className="px-3 py-6 text-center text-slate-400"
                               >
                                 {dailyReceivablesLoading
                                   ? 'Loading...'
                                   : receivablesView === 'others'
                                   ? 'No office-account entries today.'
+                                  : receivablesMethodFilter !== 'ALL'
+                                  ? `No ${receivablesMethodFilter} payments today.`
                                   : 'No receivables today.'}
                               </td>
                             </tr>
@@ -5668,18 +5836,46 @@ export default function StaffDashboard() {
                                     {g.name}
                                   </span>
                                   <span className="ml-2 text-[10px] font-bold text-slate-400">
-                                    {g.rows.length} payment
-                                    {g.rows.length !== 1 ? 's' : ''}
+                                    {g.paymentCount} payment
+                                    {g.paymentCount !== 1 ? 's' : ''}
                                     {['CASH', 'ONLINE', 'CHEQUE']
                                       .filter((m) => g.byMethod[m])
                                       .map(
                                         (m) => ` · ${m} ${peso(g.byMethod[m])}`
                                       )
                                       .join('')}
+                                    {g.returnsTotal > 0 && (
+                                      <span className="text-red-400">
+                                        {' '}
+                                        · RETURN −{peso(g.returnsTotal)}
+                                      </span>
+                                    )}
                                   </span>
+                                </td>
+                                <td className="px-3 py-1.5 text-right font-mono text-slate-400 whitespace-nowrap">
+                                  {g.seenOrders.size ? peso(g.ordersTotal) : '—'}
                                 </td>
                                 <td className="px-3 py-1.5 text-right font-mono font-black text-emerald-400 whitespace-nowrap">
                                   {peso(g.total)}
+                                </td>
+                                <td className="px-3 py-1.5 text-right font-mono whitespace-nowrap">
+                                  {!g.seenOrders.size ? (
+                                    <span className="text-slate-400">—</span>
+                                  ) : g.balanceTotal <= 0.009 ? (
+                                    <span
+                                      className="font-bold text-emerald-400"
+                                      title="Orders fully paid"
+                                    >
+                                      ✓ {peso(0)}
+                                    </span>
+                                  ) : (
+                                    <span
+                                      className="font-bold text-amber-400"
+                                      title="Remaining balance on these orders"
+                                    >
+                                      ⚠️ {peso(g.balanceTotal)}
+                                    </span>
+                                  )}
                                 </td>
                               </tr>,
                             ...g.rows.map((p: any) => (
@@ -5767,8 +5963,29 @@ export default function StaffDashboard() {
                                         </span>
                                       )}
                                 </td>
-                                <td className="px-3 py-1.5 text-right font-mono font-bold text-white whitespace-nowrap">
-                                  {peso(Number(p.amount || 0))}
+                                <td className="px-3 py-1.5 text-right font-mono text-slate-400 whitespace-nowrap">
+                                  {p._kind === 'RETURN' ||
+                                  p.orders?.total_amount == null
+                                    ? '—'
+                                    : peso(Number(p.orders.total_amount))}
+                                </td>
+                                <td className="px-3 py-1.5 text-right font-mono font-bold text-emerald-400 whitespace-nowrap">
+                                  {p._kind === 'RETURN' ? (
+                                    <span
+                                      className="text-red-400"
+                                      title="Return — shown for reference, not included in totals"
+                                    >
+                                      (−{peso(Number(p.amount || 0))})
+                                    </span>
+                                  ) : (
+                                    peso(Number(p.amount || 0))
+                                  )}
+                                </td>
+                                <td className="px-3 py-1.5 text-right font-mono text-slate-400 whitespace-nowrap">
+                                  {p._kind === 'RETURN' ||
+                                  p.orders?.remaining_balance == null
+                                    ? ''
+                                    : peso(Number(p.orders.remaining_balance))}
                                 </td>
                               </tr>
                             )),
