@@ -894,6 +894,288 @@ export async function GET(request: Request) {
           const agentQuotaTodayTotal =
             agentQuotaTodayRows.reduce((s, r) => s + r.earned, 0) + officeQuotaToday.earned;
 
+          // === DAILY RECEIVABLES (office daily report only) ===
+          // Same rules as the StaffHub Daily Receivables table:
+          //  • CASH + ONLINE = payments recorded today; CHEQUE = cheques whose CHEQUE DATE is today
+          //    (even if input on an earlier day — those are flagged ⚠️)
+          //  • Grouped by client. Today's returns (daily_returns) sit inside the client's group for
+          //    reference only — NOT added to or subtracted from any total.
+          //  • Office-account clients are listed separately under OTHERS — NOT in the totals.
+          //  • Order Total / Balance come from the order itself (balance = current remaining_balance).
+          // Built in its own try/catch so a problem here can never stop the rest of the report.
+          let receivablesHtml = '';
+          try {
+            const recvOrderCols = 'orders (client_name, order_number, total_amount, remaining_balance)';
+            const [
+              { data: recvCashOnline, error: recvErr1 },
+              { data: recvCheques, error: recvErr2 },
+              { data: recvReturnsRaw, error: recvErr3 },
+            ] = await Promise.all([
+              supabaseAdmin
+                .from('daily_payments')
+                .select(`*, ${recvOrderCols}`)
+                .eq('branch_id', b.id)
+                .eq('report_date', reportDate)
+                .in('payment_method', ['CASH', 'ONLINE']),
+              supabaseAdmin
+                .from('daily_payments')
+                .select(`*, ${recvOrderCols}`)
+                .eq('branch_id', b.id)
+                .eq('payment_method', 'CHEQUE')
+                .eq('cheque_date', reportDate),
+              supabaseAdmin
+                .from('daily_returns')
+                .select('*')
+                .eq('branch_id', b.id)
+                .eq('report_date', reportDate),
+            ]);
+            if (recvErr1) console.error(`⚠️ Receivables (cash/online) error for ${b.branch_name}:`, recvErr1);
+            if (recvErr2) console.error(`⚠️ Receivables (cheques) error for ${b.branch_name}:`, recvErr2);
+            if (recvErr3) console.warn(`⚠️ Receivables (returns) warning for ${b.branch_name}:`, recvErr3);
+
+            // Returns: use the linked order's client name so they group with that client's payments
+            const recvRetOrderIds = [
+              ...new Set((recvReturnsRaw || []).map((r: any) => r.order_id).filter(Boolean)),
+            ] as string[];
+            const recvRetOrderMap = new Map<string, any>();
+            if (recvRetOrderIds.length > 0) {
+              const { data: recvRetOrders } = await supabaseAdmin
+                .from('orders')
+                .select('id, client_name, order_number')
+                .in('id', recvRetOrderIds);
+              (recvRetOrders || []).forEach((o: any) => recvRetOrderMap.set(o.id, o));
+            }
+            const recvReturns = (recvReturnsRaw || []).map((r: any) => {
+              const o = r.order_id ? recvRetOrderMap.get(r.order_id) : null;
+              return {
+                ...r,
+                _kind: 'RETURN',
+                payment_method: 'RETURN',
+                orders: {
+                  client_name: o?.client_name || r.customer_name || null,
+                  order_number: o?.order_number || r.order_number || null,
+                },
+              };
+            });
+            const recvRows: any[] = [...(recvCashOnline || []), ...(recvCheques || []), ...recvReturns];
+
+            const recvEsc = (s: any) =>
+              String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+            const recvPeso = (n: number) =>
+              `₱${Number(n || 0).toLocaleString(undefined, { maximumFractionDigits: 2 })}`;
+            const recvClientOf = (p: any) => String(p.orders?.client_name || p.customer_name || 'LEGACY PAYMENT');
+
+            // Office-account clients (clients.is_office_account) → OTHERS, not in totals
+            const recvOfficeSet = new Set<string>();
+            const recvNames = [...new Set(recvRows.map(recvClientOf))];
+            if (recvNames.length > 0) {
+              const { data: recvClients } = await supabaseAdmin
+                .from('clients')
+                .select('client_name, is_office_account')
+                .in('client_name', recvNames);
+              (recvClients || []).forEach((c: any) => {
+                if (c.is_office_account) recvOfficeSet.add(c.client_name);
+              });
+            }
+            const recvIsOffice = (p: any) => recvOfficeSet.has(recvClientOf(p));
+            const recvInputBy = await buildPaymentInputByLookup(recvRows);
+
+            const recvMain = recvRows.filter((p: any) => !recvIsOffice(p));
+            const recvOthers = recvRows.filter((p: any) => recvIsOffice(p));
+            const recvSum = (rows: any[], method: string) =>
+              rows
+                .filter((p: any) => p.payment_method === method)
+                .reduce((s: number, p: any) => s + Number(p.amount || 0), 0);
+            const recvCash = recvSum(recvMain, 'CASH');
+            const recvOnline = recvSum(recvMain, 'ONLINE');
+            const recvCheque = recvSum(recvMain, 'CHEQUE');
+
+            // Cheques dated today but input on an earlier day
+            const recvOldCheques = recvRows.filter(
+              (p: any) =>
+                p.payment_method === 'CHEQUE' && p.report_date && String(p.report_date).slice(0, 10) < reportDate
+            );
+            const recvOldChequeTotal = recvOldCheques.reduce((s: number, p: any) => s + Number(p.amount || 0), 0);
+
+            const recvMethodRank: Record<string, number> = { CASH: 0, ONLINE: 1, CHEQUE: 2, RETURN: 3 };
+            const recvMethodColor: Record<string, string> = {
+              CASH: '#059669',
+              ONLINE: '#0284c7',
+              CHEQUE: '#7c3aed',
+              RETURN: '#dc2626',
+            };
+            const recvRecorded = (p: any) =>
+              String(p.report_date || '').slice(0, 10) === reportDate
+                ? new Date(p.created_at).toLocaleTimeString('en-PH', {
+                    hour: 'numeric',
+                    minute: '2-digit',
+                    hour12: true,
+                    timeZone: 'Asia/Manila',
+                  })
+                : `<span style="color:#d97706;font-weight:700;">⚠️ ${recvEsc(p.report_date)}</span>`;
+
+            // One header row per client (tally) + that client's payments/returns
+            const recvGroupsHtml = (rows: any[]) => {
+              const groups = new Map<string, any>();
+              rows.forEach((p: any) => {
+                const name = recvClientOf(p);
+                const key = name.trim().toUpperCase();
+                if (!groups.has(key))
+                  groups.set(key, {
+                    name,
+                    rows: [] as any[],
+                    paid: 0,
+                    byMethod: {} as Record<string, number>,
+                    paymentCount: 0,
+                    returnsTotal: 0,
+                    seenOrders: new Set<string>(),
+                    ordersTotal: 0,
+                    balanceTotal: 0,
+                  });
+                const g = groups.get(key);
+                const amt = Number(p.amount || 0);
+                g.rows.push(p);
+                if (p._kind === 'RETURN') {
+                  g.returnsTotal += amt; // reference only — not in totals
+                  return;
+                }
+                g.paymentCount += 1;
+                g.paid += amt;
+                g.byMethod[p.payment_method] = (g.byMethod[p.payment_method] || 0) + amt;
+                // Tally: each order counted once, even with 2 payments today
+                if (p.order_id && !g.seenOrders.has(p.order_id)) {
+                  g.seenOrders.add(p.order_id);
+                  g.ordersTotal += Number(p.orders?.total_amount || 0);
+                  g.balanceTotal += Number(p.orders?.remaining_balance || 0);
+                }
+              });
+              return Array.from(groups.values())
+                .sort((a: any, b2: any) => a.name.localeCompare(b2.name))
+                .map((g: any) => {
+                  const methodsText = ['CASH', 'ONLINE', 'CHEQUE']
+                    .filter((m) => g.byMethod[m])
+                    .map((m) => ` · ${m} ${recvPeso(g.byMethod[m])}`)
+                    .join('');
+                  const balanceCell = !g.seenOrders.size
+                    ? '<span style="color:#94a3b8;">—</span>'
+                    : g.balanceTotal <= 0.009
+                    ? `<span style="color:#059669;font-weight:800;">✓ ${recvPeso(0)}</span>`
+                    : `<span style="color:#d97706;font-weight:800;">⚠️ ${recvPeso(g.balanceTotal)}</span>`;
+                  const headerRow = `
+                            <tr style="background:#f1f5f9;border-top:2px solid #e2e8f0;">
+                              <td colspan="7" style="padding:7px 5px;">
+                                <span style="font-weight:800;color:#0f172a;text-transform:uppercase;">${recvEsc(g.name)}</span>
+                                <span style="font-size:10px;color:#64748b;font-weight:600;"> ${g.paymentCount} payment${g.paymentCount !== 1 ? 's' : ''}${methodsText}</span>${
+                                  g.returnsTotal > 0
+                                    ? `<span style="font-size:10px;color:#dc2626;font-weight:700;"> · RETURN −${recvPeso(g.returnsTotal)}</span>`
+                                    : ''
+                                }
+                              </td>
+                              <td style="padding:7px 5px;text-align:right;color:#64748b;white-space:nowrap;">${g.seenOrders.size ? recvPeso(g.ordersTotal) : '—'}</td>
+                              <td style="padding:7px 5px;text-align:right;color:#059669;font-weight:900;white-space:nowrap;">${recvPeso(g.paid)}</td>
+                              <td style="padding:7px 5px;text-align:right;white-space:nowrap;">${balanceCell}</td>
+                            </tr>`;
+                  const itemRows = [...g.rows]
+                    .sort(
+                      (x: any, y: any) =>
+                        (recvMethodRank[x.payment_method] ?? 9) - (recvMethodRank[y.payment_method] ?? 9) ||
+                        String(x.created_at || '').localeCompare(String(y.created_at || ''))
+                    )
+                    .map((p: any) => {
+                      const isReturn = p._kind === 'RETURN';
+                      const amountCell = isReturn
+                        ? `<span style="color:#dc2626;">(−${recvPeso(Number(p.amount || 0))})</span>`
+                        : recvPeso(Number(p.amount || 0));
+                      return `
+                            <tr style="background:#ffffff;border-bottom:1px solid #f1f5f9;">
+                              <td style="padding:6px 5px;font-weight:800;color:${recvMethodColor[p.payment_method] || '#374151'};">${recvEsc(p.payment_method)}</td>
+                              <td style="padding:6px 5px;font-family:monospace;color:#6366f1;white-space:nowrap;">${recvEsc(p.orders?.order_number || '—')}</td>
+                              <td style="padding:6px 5px;font-family:monospace;color:#d97706;white-space:nowrap;">${recvEsc(p.pr_number || '—')}</td>
+                              <td style="padding:6px 5px;color:#475569;word-break:break-word;max-width:110px;">${recvEsc(p.notes || '—')}</td>
+                              <td style="padding:6px 5px;color:#475569;font-size:11px;white-space:nowrap;">${recvEsc(recvInputBy(p))}</td>
+                              <td style="padding:6px 5px;font-size:11px;white-space:nowrap;">${
+                                p.checked_by
+                                  ? `<span style="color:#059669;font-weight:700;">✓ ${recvEsc(p.checked_by)}</span>`
+                                  : '<span style="color:#94a3b8;">—</span>'
+                              }</td>
+                              <td style="padding:6px 5px;color:#6b7280;white-space:nowrap;">${recvRecorded(p)}</td>
+                              <td style="padding:6px 5px;text-align:right;color:#94a3b8;white-space:nowrap;">${
+                                isReturn || p.orders?.total_amount == null ? '—' : recvPeso(Number(p.orders.total_amount))
+                              }</td>
+                              <td style="padding:6px 5px;text-align:right;font-weight:800;color:#059669;white-space:nowrap;">${amountCell}</td>
+                              <td style="padding:6px 5px;text-align:right;color:#94a3b8;white-space:nowrap;">${
+                                isReturn || p.orders?.remaining_balance == null ? '' : recvPeso(Number(p.orders.remaining_balance))
+                              }</td>
+                            </tr>`;
+                    })
+                    .join('');
+                  return headerRow + itemRows;
+                })
+                .join('');
+            };
+
+            const recvTh = (label: string, right = false) =>
+              `<th style="padding:8px 5px;font-weight:700;letter-spacing:0.5px;text-transform:uppercase;font-size:9px;${right ? 'text-align:right;' : ''}">${label}</th>`;
+
+            receivablesHtml = `
+                <!-- ===== DAILY RECEIVABLES ===== -->
+                <div style="padding:28px 32px 0 32px;">
+                  <div style="display:flex;align-items:center;gap:8px;margin-bottom:14px;">
+                    <div style="width:4px;height:20px;background:#10b981;border-radius:2px;"></div>
+                    <span style="font-size:11px;font-weight:800;letter-spacing:3px;color:#64748b;text-transform:uppercase;">Daily Receivables</span>
+                  </div>
+                  <div style="display:flex;gap:10px;margin-bottom:14px;flex-wrap:wrap;">
+                    <div style="flex:1;min-width:100px;border-left:3px solid #10b981;padding:8px 12px;background:#f8fafc;">
+                      <div style="font-size:10px;color:#64748b;font-weight:700;letter-spacing:1px;text-transform:uppercase;">Cash</div>
+                      <div style="font-size:15px;font-weight:700;color:#111827;">${recvPeso(recvCash)}</div>
+                    </div>
+                    <div style="flex:1;min-width:100px;border-left:3px solid #38bdf8;padding:8px 12px;background:#f8fafc;">
+                      <div style="font-size:10px;color:#64748b;font-weight:700;letter-spacing:1px;text-transform:uppercase;">Online</div>
+                      <div style="font-size:15px;font-weight:700;color:#111827;">${recvPeso(recvOnline)}</div>
+                    </div>
+                    <div style="flex:1;min-width:100px;border-left:3px solid #a78bfa;padding:8px 12px;background:#f8fafc;">
+                      <div style="font-size:10px;color:#64748b;font-weight:700;letter-spacing:1px;text-transform:uppercase;">Cheque (dated today)</div>
+                      <div style="font-size:15px;font-weight:700;color:#111827;">${recvPeso(recvCheque)}</div>
+                    </div>
+                  </div>
+                  ${
+                    recvOldCheques.length > 0
+                      ? `<div style="margin:0 0 12px 0;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:8px 12px;color:#b45309;font-size:11px;">⚠️ <strong>${recvOldCheques.length}</strong> cheque${recvOldCheques.length !== 1 ? 's' : ''} dated today ${recvOldCheques.length !== 1 ? 'were' : 'was'} input on a previous day (<strong>${recvPeso(recvOldChequeTotal)}</strong>) — marked ⚠️ in the Recorded column.</div>`
+                      : ''
+                  }
+                  ${
+                    recvRows.length === 0
+                      ? `<div style="border:1px solid #e2e8f0;border-radius:10px;padding:16px;text-align:center;color:#94a3b8;font-size:12px;margin-bottom:28px;">No receivables today.</div>`
+                      : `
+                  <div style="overflow-x:auto;border-radius:10px;border:1px solid #e2e8f0;">
+                    <table style="width:100%;border-collapse:collapse;font-size:10.5px;">
+                      <thead>
+                        <tr style="background:#1e293b;color:#94a3b8;text-align:left;">
+                          ${recvTh('Method')}${recvTh('SO#')}${recvTh('PR#')}${recvTh('Ref/Notes')}${recvTh('Input By')}${recvTh('Checked')}${recvTh('Recorded')}${recvTh('Order', true)}${recvTh('Amount', true)}${recvTh('Balance', true)}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        ${recvGroupsHtml(recvMain)}
+                        ${
+                          recvOthers.length > 0
+                            ? `<tr style="background:#fef3c7;"><td colspan="10" style="padding:7px 5px;font-size:10px;font-weight:800;letter-spacing:2px;color:#92400e;text-transform:uppercase;">Others — office accounts (not in totals)</td></tr>${recvGroupsHtml(recvOthers)}`
+                            : ''
+                        }
+                      </tbody>
+                    </table>
+                  </div>
+                  <p style="margin:8px 2px 28px 2px;color:#94a3b8;font-size:10px;line-height:1.5;">Cash and online = payments recorded today; cheque = cheques whose cheque date is today (even if input earlier). Grouped by client: the client row shows Order Total · <strong>Paid</strong> · Balance (✓ = orders fully paid, ⚠️ = balance remaining). Each order is counted once per client. Returns are listed in red for reference only and are not added to or subtracted from any total. Office accounts are listed under Others and are not in the totals. Balance is the order's current remaining balance.</p>`
+                  }
+                </div>
+
+                <!-- ===== DIVIDER ===== -->
+                <div style="margin:0 32px;border-top:1px solid #e2e8f0;"></div>
+`;
+          } catch (recvErr: any) {
+            console.error(`⚠️ Daily Receivables section failed for ${b.branch_name}:`, recvErr);
+            receivablesHtml = '';
+          }
+
           // === FULL HTML ===
           const reportNotes = report?.notes?.trim() || '';
 
@@ -914,6 +1196,7 @@ export async function GET(request: Request) {
                   <p style="margin:0;color:#64748b;font-size:14px;font-weight:500;">${reportDate}</p>
                 </div>
 
+                ${receivablesHtml}
                 <!-- ===== DAILY SALES SUMMARY CARDS ===== -->
                 <div style="padding:28px 32px 0 32px;">
                   <div style="display:flex;align-items:center;gap:8px;margin-bottom:18px;">
