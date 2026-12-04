@@ -145,7 +145,7 @@ export default function ReturnOrder() {
 
     const { data, error } = await supabase
       .from('orders')
-      .select(`*, order_items (*, inventory:product_id (item_name, stock))`)
+      .select(`*, order_items (*, inventory:product_id (item_name, stock, item_type))`)
       .eq('branch_id', currentBranchId)
       .ilike('order_number', `%${searchTerm}%`)
       .order('created_at', { ascending: false });
@@ -238,7 +238,7 @@ export default function ReturnOrder() {
 
       for (const item of returnedItems) {
         const itemValue = Number(item.subtotal || 0);
-        const category = (item.inventory?.category || 'Generic').toLowerCase();
+        const category = (item.inventory?.item_type || 'Generic').toLowerCase();
 
         if (category === 'branded') {
           brandedAdjustment += itemValue;
@@ -348,6 +348,62 @@ export default function ReturnOrder() {
         .eq('id', activeOrder.id);
 
       if (orderError) throw orderError;
+
+      // 3b. LOG TO daily_returns (OFFICE BRANCHES ONLY) — one row per
+      // committed return, shaped like daily_payments for reporting.
+      // starting_total = order total BEFORE this return, actual_total = AFTER.
+      // Notes list each returned product with its qty (same product queued
+      // more than once is merged into one line).
+      const logBranchId = currentBranchId || activeOrder.branch_id;
+      const { data: logBranch } = await supabase
+        .from('branches')
+        .select('is_office_use')
+        .eq('id', logBranchId)
+        .single();
+
+      if (logBranch?.is_office_use === true) {
+        const returnedByProduct = new Map<string, number>();
+        for (const item of returnedItems) {
+          const name = item.inventory?.item_name || 'Legacy_Item';
+          returnedByProduct.set(
+            name,
+            (returnedByProduct.get(name) || 0) + Number(item.quantity || 0)
+          );
+        }
+        const returnNotes = Array.from(returnedByProduct.entries())
+          .map(([name, qty]) => `${name} x${qty}`)
+          .join(', ');
+
+        const {
+          data: { user: returnUser },
+        } = await supabase.auth.getUser();
+
+        const { error: returnLogError } = await supabase
+          .from('daily_returns')
+          .insert({
+            branch_id: logBranchId,
+            report_date: new Date().toLocaleDateString('en-CA', {
+              timeZone: 'Asia/Manila',
+            }), // YYYY-MM-DD, PHT
+            customer_name: activeOrder.client_name || null,
+            order_id: activeOrder.id,
+            order_number: activeOrder.order_number,
+            starting_total: round2(currentTotal),
+            amount: round2(totalAdjustment),
+            actual_total: newTotal,
+            notes: returnNotes,
+            created_by: returnUser?.id || null,
+          });
+
+        if (returnLogError) {
+          // Stock and order are already adjusted at this point, so don't
+          // report the whole return as failed. Just warn that the log is missing.
+          console.error('⚠️ daily_returns log failed:', returnLogError.message);
+          alert(
+            `Return was applied, but logging to daily_returns failed: ${returnLogError.message}`
+          );
+        }
+      }
 
       // 4. HEAL BUY_COST — Revert inventory buy_cost to the highest PO cost
       // This is critical because buy_cost may have changed since the original sale.
@@ -571,12 +627,12 @@ export default function ReturnOrder() {
                           <td className="p-6 text-center">
                             <span
                               className={`text-[8px] font-black uppercase px-2 py-1 rounded ${
-                                item.inventory?.category === 'Branded'
+                                (item.inventory?.item_type || '').toLowerCase() === 'branded'
                                   ? 'bg-blue-500/10 text-blue-500 border border-blue-500/20'
                                   : 'bg-purple-500/10 text-purple-500 border border-purple-500/20'
                               }`}
                             >
-                              {item.inventory?.category || 'Generic'}
+                              {item.inventory?.item_type || 'Generic'}
                             </span>
                           </td>
                           <td className="p-6 text-center font-mono text-emerald-500 font-bold">
