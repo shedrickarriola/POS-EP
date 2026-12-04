@@ -278,7 +278,7 @@ export default function StaffDashboard() {
   const [receivablesSort, setReceivablesSort] = useState<{
     key: string;
     dir: 'asc' | 'desc';
-  }>({ key: 'client', dir: 'asc' });
+  }>({ key: 'method', dir: 'asc' });
 
   // === NEW: Collection Payment Modal ===
   const [showCollectionModal, setShowCollectionModal] = useState(false);
@@ -5444,9 +5444,9 @@ export default function StaffDashboard() {
                     );
                   }
                 );
-                // ---- Group by client name. Group order follows the current
-                // sort (first appearance); sorting by Amount orders groups by
-                // client subtotal instead. ----
+                // ---- Group by client name. Groups are always A→Z by client;
+                // sorting by Amount orders groups by client subtotal instead.
+                // The column sort applies to the payments inside each group. ----
                 const groupMap = new Map<
                   string,
                   {
@@ -5477,20 +5477,19 @@ export default function StaffDashboard() {
                     (g.byMethod[p.payment_method] || 0) + amt;
                 });
                 const receivableGroups = Array.from(groupMap.values());
-                if (receivablesSort.key === 'amount') {
-                  receivableGroups.sort((a, b) =>
-                    receivablesSort.dir === 'asc'
+                receivableGroups.sort((a, b) =>
+                  receivablesSort.key === 'amount'
+                    ? receivablesSort.dir === 'asc'
                       ? a.total - b.total
                       : b.total - a.total
-                  );
-                }
+                    : a.name.localeCompare(b.name)
+                );
                 const sortHeaders: Array<{
                   key: string;
                   label: string;
                   right?: boolean;
                 }> = [
                   { key: 'method', label: 'Method' },
-                  { key: 'client', label: 'Client' },
                   { key: 'so', label: 'SO#' },
                   { key: 'pr', label: 'PR#' },
                   { key: 'notes', label: 'Ref / Notes' },
@@ -5651,7 +5650,7 @@ export default function StaffDashboard() {
                           {viewRows.length === 0 ? (
                             <tr>
                               <td
-                                colSpan={9}
+                                colSpan={8}
                                 className="px-3 py-6 text-center text-slate-400"
                               >
                                 {dailyReceivablesLoading
@@ -5664,7 +5663,7 @@ export default function StaffDashboard() {
                           ) : (
                             receivableGroups.flatMap((g) => [
                               <tr key={`grp-${g.key}`} className="bg-slate-950">
-                                <td colSpan={8} className="px-3 py-1.5">
+                                <td colSpan={7} className="px-3 py-1.5">
                                   <span className="font-black text-white uppercase">
                                     {g.name}
                                   </span>
@@ -5692,11 +5691,6 @@ export default function StaffDashboard() {
                                   }`}
                                 >
                                   {p.payment_method}
-                                </td>
-                                <td className="px-3 py-1.5 font-bold text-slate-200 whitespace-nowrap">
-                                  {p.orders?.client_name ||
-                                    p.customer_name ||
-                                    'LEGACY PAYMENT'}
                                 </td>
                                 <td className="px-3 py-1.5 font-mono text-amber-400 whitespace-nowrap">
                                   {p.orders?.order_number || '—'}
