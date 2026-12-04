@@ -264,6 +264,10 @@ export default function StaffDashboard() {
   // === DAILY RECEIVABLES (admin accounts + OFFICE branches only) ===
   const [dailyReceivables, setDailyReceivables] = useState<any[]>([]);
   const [dailyReceivablesLoading, setDailyReceivablesLoading] = useState(false);
+  // 'main' = regular clients (counted in totals); 'others' = office accounts
+  const [receivablesView, setReceivablesView] = useState<'main' | 'others'>(
+    'main'
+  );
   // === UPCOMING RECEIVABLES (post-dated cheques, cheque_date > today) ===
   const [showUpcomingModal, setShowUpcomingModal] = useState(false);
   const [upcomingCheques, setUpcomingCheques] = useState<any[]>([]);
@@ -2135,6 +2139,32 @@ export default function StaffDashboard() {
     }
   };
 
+  // Flag payments whose client is an office account (clients.is_office_account)
+  // — matched by order client_name, else customer_name (same as Weekly Report)
+  const attachOfficeFlags = async (rows: any[]) => {
+    const names = [
+      ...new Set(
+        rows
+          .map((r: any) => r.orders?.client_name || r.customer_name)
+          .filter(Boolean)
+      ),
+    ].map(String);
+    const officeMap: Record<string, boolean> = {};
+    if (names.length) {
+      const { data: clientsData } = await supabase
+        .from('clients')
+        .select('client_name, is_office_account')
+        .in('client_name', names);
+      (clientsData || []).forEach((c: any) => {
+        officeMap[c.client_name] = c.is_office_account === true;
+      });
+    }
+    rows.forEach((r: any) => {
+      r.is_office_account =
+        officeMap[r.orders?.client_name || r.customer_name || ''] || false;
+    });
+  };
+
   // === UPCOMING RECEIVABLES: post-dated cheques (cheque date after today) ===
   const fetchUpcomingCheques = async (branchId: string) => {
     if (!branchId) return;
@@ -2211,6 +2241,7 @@ export default function StaffDashboard() {
       );
 
       await attachCreatorNames(rows);
+      await attachOfficeFlags(rows);
       setDailyReceivables(rows);
     } catch (err: any) {
       console.error('Daily receivables error:', err);
@@ -5327,8 +5358,22 @@ export default function StaffDashboard() {
             {isAdmin &&
               (() => {
                 const today = new Date().toISOString().split('T')[0];
+                // Office-account clients are kept OUT of the totals and are
+                // listed under the OTHERS button instead
+                const mainRows = dailyReceivables.filter(
+                  (p: any) => !p.is_office_account
+                );
+                const otherRows = dailyReceivables.filter(
+                  (p: any) => p.is_office_account
+                );
+                const viewRows =
+                  receivablesView === 'others' ? otherRows : mainRows;
+                const othersTotal = otherRows.reduce(
+                  (s: number, p: any) => s + Number(p.amount || 0),
+                  0
+                );
                 const sumOf = (method: string) =>
-                  dailyReceivables
+                  mainRows
                     .filter((p: any) => p.payment_method === method)
                     .reduce((s: number, p: any) => s + Number(p.amount || 0), 0);
                 const cashTotal = sumOf('CASH');
@@ -5381,7 +5426,7 @@ export default function StaffDashboard() {
                       return 0;
                   }
                 };
-                const sortedReceivables = [...dailyReceivables].sort(
+                const sortedReceivables = [...viewRows].sort(
                   (a: any, b: any) => {
                     const va = sortValue(a);
                     const vb = sortValue(b);
@@ -5415,7 +5460,7 @@ export default function StaffDashboard() {
                   { key: 'amount', label: 'Amount', right: true },
                 ];
                 // Cheques dated today but INPUT on an earlier day
-                const oldCheques = dailyReceivables.filter(
+                const oldCheques = viewRows.filter(
                   (p: any) =>
                     p.payment_method === 'CHEQUE' &&
                     p.report_date &&
@@ -5425,7 +5470,7 @@ export default function StaffDashboard() {
                   (s: number, p: any) => s + Number(p.amount || 0),
                   0
                 );
-                const checkedCount = dailyReceivables.filter(
+                const checkedCount = viewRows.filter(
                   (p: any) => !!p.checked_by
                 ).length;
                 const toggleReceivablesSort = (key: string) =>
@@ -5444,6 +5489,11 @@ export default function StaffDashboard() {
                         <span className="ml-2 font-mono text-[10px] text-slate-400">
                           {today}
                         </span>
+                        {receivablesView === 'others' && (
+                          <span className="ml-2 text-[10px] text-amber-400">
+                            — OTHERS (OFFICE ACCOUNTS · NOT IN TOTALS)
+                          </span>
+                        )}
                       </h4>
                       <div className="flex flex-wrap items-center gap-2 text-[11px] font-black">
                         <span className="px-3 py-1 rounded-xl bg-slate-950 border border-white/10">
@@ -5462,15 +5512,39 @@ export default function StaffDashboard() {
                           <span className="text-slate-400">CHECKED</span>{' '}
                           <span
                             className={
-                              dailyReceivables.length > 0 &&
-                              checkedCount === dailyReceivables.length
+                              viewRows.length > 0 &&
+                              checkedCount === viewRows.length
                                 ? 'text-emerald-400'
                                 : 'text-white'
                             }
                           >
-                            {checkedCount}/{dailyReceivables.length}
+                            {checkedCount}/{viewRows.length}
                           </span>
                         </span>
+                        <button
+                          onClick={() =>
+                            setReceivablesView((v) =>
+                              v === 'others' ? 'main' : 'others'
+                            )
+                          }
+                          title="Office-account clients (not counted in the totals)"
+                          className={`px-3 py-1 rounded-xl border text-[11px] font-black whitespace-nowrap ${
+                            receivablesView === 'others'
+                              ? 'bg-amber-500 border-amber-500 text-white'
+                              : 'bg-slate-950 border-white/10 hover:border-white/30'
+                          }`}
+                        >
+                          {receivablesView === 'others' ? (
+                            '← BACK'
+                          ) : (
+                            <>
+                              <span className="text-amber-400">OTHERS</span>{' '}
+                              <span className="text-white">
+                                {otherRows.length} · {peso(othersTotal)}
+                              </span>
+                            </>
+                          )}
+                        </button>
                         <button
                           onClick={() => {
                             setShowUpcomingModal(true);
@@ -5534,7 +5608,7 @@ export default function StaffDashboard() {
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-white/10">
-                          {dailyReceivables.length === 0 ? (
+                          {viewRows.length === 0 ? (
                             <tr>
                               <td
                                 colSpan={9}
@@ -5542,6 +5616,8 @@ export default function StaffDashboard() {
                               >
                                 {dailyReceivablesLoading
                                   ? 'Loading...'
+                                  : receivablesView === 'others'
+                                  ? 'No office-account entries today.'
                                   : 'No receivables today.'}
                               </td>
                             </tr>
