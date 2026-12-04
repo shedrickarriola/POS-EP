@@ -261,6 +261,16 @@ export default function StaffDashboard() {
   const [pendingOrders, setPendingOrders] = useState<any[]>([]);
   const [deliveryOrders, setDeliveryOrders] = useState<any[]>([]);
   const [collectionOrders, setCollectionOrders] = useState<any[]>([]);
+  // === DAILY RECEIVABLES (admin accounts + OFFICE branches only) ===
+  const [dailyReceivables, setDailyReceivables] = useState<any[]>([]);
+  const [dailyReceivablesLoading, setDailyReceivablesLoading] = useState(false);
+  const [checkingReceivableId, setCheckingReceivableId] = useState<
+    string | null
+  >(null);
+  const [receivablesSort, setReceivablesSort] = useState<{
+    key: string;
+    dir: 'asc' | 'desc';
+  }>({ key: 'method', dir: 'asc' });
 
   // === NEW: Collection Payment Modal ===
   const [showCollectionModal, setShowCollectionModal] = useState(false);
@@ -619,6 +629,7 @@ export default function StaffDashboard() {
           notes: standalonePayment.notes || '',
           pr_number: standalonePayment.pr_number.trim() || null,
           order_id: null, // ← No order linked
+          created_by: profile?.id || null,
         },
       ]);
 
@@ -1042,6 +1053,15 @@ export default function StaffDashboard() {
       loadBranchClientsAndAgents(selectedBranch.id);
     }
   }, [selectedBranch]);
+
+  // Daily Receivables: load once the admin profile + OFFICE branch are known
+  useEffect(() => {
+    if (isAdmin && selectedBranch?.is_office_use && selectedBranch?.id) {
+      fetchDailyReceivables(selectedBranch.id);
+    } else {
+      setDailyReceivables([]);
+    }
+  }, [selectedBranch?.id, selectedBranch?.is_office_use, isAdmin]);
 
   // ==================== TOP 100 PRODUCTS SIDE PANE ====================
   // Loads on StaffHub open / branch change and refreshes every 5 minutes.
@@ -2073,6 +2093,160 @@ export default function StaffDashboard() {
       setWeeklyReportLoading(false);
     }
   };
+  // === DAILY RECEIVABLES (admin accounts + OFFICE branches only) ===
+  // CASH + ONLINE = payments recorded today.
+  // CHEQUE = cheques whose CHEQUE DATE is today (whenever they were recorded),
+  // since that is the day the cheque actually becomes receivable.
+  const fetchDailyReceivables = async (branchId: string) => {
+    if (!branchId) return;
+    const today = new Date().toISOString().split('T')[0];
+    const cols = `
+      id, amount, payment_method, cheque_date, pr_number, customer_name,
+      notes, created_at, report_date, created_by, order_id,
+      checked_by, checked_at,
+      orders ( order_number, client_name )
+    `;
+    setDailyReceivablesLoading(true);
+    try {
+      const [cashOnline, cheques] = await Promise.all([
+        supabase
+          .from('daily_payments')
+          .select(cols)
+          .eq('branch_id', branchId)
+          .eq('report_date', today)
+          .in('payment_method', ['CASH', 'ONLINE']),
+        supabase
+          .from('daily_payments')
+          .select(cols)
+          .eq('branch_id', branchId)
+          .eq('payment_method', 'CHEQUE')
+          .eq('cheque_date', today),
+      ]);
+      if (cashOnline.error) throw cashOnline.error;
+      if (cheques.error) throw cheques.error;
+
+      const methodOrder: Record<string, number> = {
+        CASH: 0,
+        ONLINE: 1,
+        CHEQUE: 2,
+      };
+      const rows = [...(cashOnline.data || []), ...(cheques.data || [])].sort(
+        (a: any, b: any) =>
+          (methodOrder[a.payment_method] ?? 9) -
+            (methodOrder[b.payment_method] ?? 9) ||
+          String(a.created_at || '').localeCompare(String(b.created_at || ''))
+      );
+
+      // created_by may hold a profile id or an email — show the person's name
+      const creators = [
+        ...new Set(rows.map((r: any) => r.created_by).filter(Boolean)),
+      ].map(String);
+      if (creators.length) {
+        const nameMap: Record<string, string> = {};
+        const ids = creators.filter((c) => /^[0-9a-f-]{36}$/i.test(c));
+        const emails = creators.filter((c) => c.includes('@'));
+        if (ids.length) {
+          const { data: byId } = await supabase
+            .from('profiles')
+            .select('id, full_name, email')
+            .in('id', ids);
+          (byId || []).forEach((pr: any) => {
+            nameMap[pr.id] = pr.full_name || pr.email;
+          });
+        }
+        if (emails.length) {
+          const { data: byEmail } = await supabase
+            .from('profiles')
+            .select('full_name, email')
+            .in('email', emails);
+          (byEmail || []).forEach((pr: any) => {
+            nameMap[pr.email] = pr.full_name || pr.email;
+          });
+        }
+        rows.forEach((r: any) => {
+          r.created_by_name = nameMap[String(r.created_by)] || r.created_by;
+        });
+      }
+      setDailyReceivables(rows);
+    } catch (err: any) {
+      console.error('Daily receivables error:', err);
+      triggerToast('Failed to load Daily Receivables: ' + err.message, 'error');
+    } finally {
+      setDailyReceivablesLoading(false);
+    }
+  };
+
+  // Mark a Daily Receivables entry as checked (same convention as
+  // daily_reports: checked_by = checker's full name)
+  const handleCheckReceivable = async (payment: any) => {
+    if (!payment?.id || checkingReceivableId) return;
+    const checker = profile?.full_name || profile?.email || 'Admin';
+    const checkedAt = new Date().toISOString();
+    setCheckingReceivableId(payment.id);
+    try {
+      const { error } = await supabase
+        .from('daily_payments')
+        .update({ checked_by: checker, checked_at: checkedAt })
+        .eq('id', payment.id);
+      if (error) throw error;
+      setDailyReceivables((prev: any[]) =>
+        prev.map((p: any) =>
+          p.id === payment.id
+            ? { ...p, checked_by: checker, checked_at: checkedAt }
+            : p
+        )
+      );
+      triggerToast(`✅ Checked by ${checker}`, 'success');
+    } catch (err: any) {
+      console.error('Check receivable error:', err);
+      triggerToast('Failed to mark as checked: ' + err.message, 'error');
+    } finally {
+      setCheckingReceivableId(null);
+    }
+  };
+
+  // Undo a check — only the person who checked it can undo it
+  const handleUndoCheckReceivable = async (payment: any) => {
+    if (!payment?.id || checkingReceivableId) return;
+    const me = profile?.full_name || profile?.email || 'Admin';
+    if (payment.checked_by !== me) {
+      triggerToast(
+        `Only ${payment.checked_by} can undo this check`,
+        'error'
+      );
+      return;
+    }
+    if (!window.confirm('Undo your check on this payment?')) return;
+    setCheckingReceivableId(payment.id);
+    try {
+      const { data: undone, error } = await supabase
+        .from('daily_payments')
+        .update({ checked_by: null, checked_at: null })
+        .eq('id', payment.id)
+        .eq('checked_by', me) // only clears it if it's still your check
+        .select('id');
+      if (error) throw error;
+      if (!undone || undone.length === 0) {
+        triggerToast('Nothing to undo — check was changed elsewhere', 'error');
+        if (selectedBranch?.id) await fetchDailyReceivables(selectedBranch.id);
+        return;
+      }
+      setDailyReceivables((prev: any[]) =>
+        prev.map((p: any) =>
+          p.id === payment.id
+            ? { ...p, checked_by: null, checked_at: null }
+            : p
+        )
+      );
+      triggerToast('↩️ Check undone', 'success');
+    } catch (err: any) {
+      console.error('Undo check error:', err);
+      triggerToast('Failed to undo check: ' + err.message, 'error');
+    } finally {
+      setCheckingReceivableId(null);
+    }
+  };
+
   // === OFFICE USE - FETCH 3 TABLES ===
   const fetchOfficeOrders = async (branchId: string) => {
     if (!branchId) return;
@@ -2110,6 +2284,9 @@ export default function StaffDashboard() {
     setPendingOrders(pending || []);
     setDeliveryOrders(delivery || []);
     setCollectionOrders(collection || []);
+
+    // Keep Daily Receivables in step with every collect / reverse / change
+    if (isAdmin) await fetchDailyReceivables(branchId);
   };
 
   // ==================== EXPORT FOR DELIVERY / FOR COLLECTION ====================
@@ -2541,6 +2718,7 @@ export default function StaffDashboard() {
             notes: collectionNotes || '',
             order_id: selectedCollectionOrder.id,
             pr_number: prNumberInput.trim() || null,
+            created_by: profile?.id || null,
           },
         ]);
 
@@ -5100,6 +5278,327 @@ export default function StaffDashboard() {
                 </div>
               </div>
             </div>
+
+            {/* ====================== DAILY RECEIVABLES (admin only) ====================== */}
+            {isAdmin &&
+              (() => {
+                const today = new Date().toISOString().split('T')[0];
+                const sumOf = (method: string) =>
+                  dailyReceivables
+                    .filter((p: any) => p.payment_method === method)
+                    .reduce((s: number, p: any) => s + Number(p.amount || 0), 0);
+                const cashTotal = sumOf('CASH');
+                const onlineTotal = sumOf('ONLINE');
+                const chequeTotal = sumOf('CHEQUE');
+                const grandTotal = cashTotal + onlineTotal + chequeTotal;
+                const peso = (n: number) =>
+                  `₱${n.toLocaleString(undefined, {
+                    minimumFractionDigits: 2,
+                    maximumFractionDigits: 2,
+                  })}`;
+                const methodColor: Record<string, string> = {
+                  CASH: 'text-emerald-400',
+                  ONLINE: 'text-sky-400',
+                  CHEQUE: 'text-purple-400',
+                };
+
+                // ---- Sorting (click a column header; click again to flip) ----
+                const methodRank: Record<string, number> = {
+                  CASH: 0,
+                  ONLINE: 1,
+                  CHEQUE: 2,
+                };
+                const sortValue = (p: any): string | number => {
+                  switch (receivablesSort.key) {
+                    case 'method':
+                      return methodRank[p.payment_method] ?? 9;
+                    case 'client':
+                      return (
+                        p.orders?.client_name ||
+                        p.customer_name ||
+                        ''
+                      ).toUpperCase();
+                    case 'so':
+                      return p.orders?.order_number || '';
+                    case 'pr':
+                      return p.pr_number || '';
+                    case 'notes':
+                      return (p.notes || '').toUpperCase();
+                    case 'created_by':
+                      return String(
+                        p.created_by_name || p.created_by || ''
+                      ).toUpperCase();
+                    case 'checked_by':
+                      return (p.checked_by || '').toUpperCase();
+                    case 'recorded':
+                      return p.created_at || '';
+                    case 'amount':
+                      return Number(p.amount || 0);
+                    default:
+                      return 0;
+                  }
+                };
+                const sortedReceivables = [...dailyReceivables].sort(
+                  (a: any, b: any) => {
+                    const va = sortValue(a);
+                    const vb = sortValue(b);
+                    const primary =
+                      typeof va === 'number' && typeof vb === 'number'
+                        ? va - vb
+                        : String(va).localeCompare(String(vb), undefined, {
+                            numeric: true,
+                          });
+                    if (primary !== 0)
+                      return receivablesSort.dir === 'asc' ? primary : -primary;
+                    // Ties: oldest entry first
+                    return String(a.created_at || '').localeCompare(
+                      String(b.created_at || '')
+                    );
+                  }
+                );
+                const sortHeaders: Array<{
+                  key: string;
+                  label: string;
+                  right?: boolean;
+                }> = [
+                  { key: 'method', label: 'Method' },
+                  { key: 'client', label: 'Client' },
+                  { key: 'so', label: 'SO#' },
+                  { key: 'pr', label: 'PR#' },
+                  { key: 'notes', label: 'Ref / Notes' },
+                  { key: 'created_by', label: 'Input By' },
+                  { key: 'checked_by', label: 'Checked By' },
+                  { key: 'recorded', label: 'Recorded' },
+                  { key: 'amount', label: 'Amount', right: true },
+                ];
+                // Cheques dated today but INPUT on an earlier day
+                const oldCheques = dailyReceivables.filter(
+                  (p: any) =>
+                    p.payment_method === 'CHEQUE' &&
+                    p.report_date &&
+                    p.report_date < today
+                );
+                const oldChequeTotal = oldCheques.reduce(
+                  (s: number, p: any) => s + Number(p.amount || 0),
+                  0
+                );
+                const checkedCount = dailyReceivables.filter(
+                  (p: any) => !!p.checked_by
+                ).length;
+                const toggleReceivablesSort = (key: string) =>
+                  setReceivablesSort((prev) =>
+                    prev.key === key
+                      ? { key, dir: prev.dir === 'asc' ? 'desc' : 'asc' }
+                      : // Amount starts biggest-first; everything else A→Z
+                        { key, dir: key === 'amount' ? 'desc' : 'asc' }
+                  );
+
+                return (
+                  <div className="mt-6 bg-slate-900/40 border border-emerald-500/30 rounded-3xl p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
+                      <h4 className="font-black text-emerald-400 text-sm">
+                        💵 DAILY RECEIVABLES
+                        <span className="ml-2 font-mono text-[10px] text-slate-400">
+                          {today}
+                        </span>
+                      </h4>
+                      <div className="flex flex-wrap items-center gap-2 text-[11px] font-black">
+                        <span className="px-3 py-1 rounded-xl bg-slate-950 border border-white/10">
+                          <span className="text-emerald-400">CASH</span>{' '}
+                          <span className="text-white">{peso(cashTotal)}</span>
+                        </span>
+                        <span className="px-3 py-1 rounded-xl bg-slate-950 border border-white/10">
+                          <span className="text-sky-400">ONLINE</span>{' '}
+                          <span className="text-white">{peso(onlineTotal)}</span>
+                        </span>
+                        <span className="px-3 py-1 rounded-xl bg-slate-950 border border-white/10">
+                          <span className="text-purple-400">CHEQUE</span>{' '}
+                          <span className="text-white">{peso(chequeTotal)}</span>
+                        </span>
+                        <span className="px-3 py-1 rounded-xl bg-slate-950 border border-white/10">
+                          <span className="text-amber-400">TOTAL</span>{' '}
+                          <span className="text-white">{peso(grandTotal)}</span>
+                        </span>
+                        <span className="px-3 py-1 rounded-xl bg-slate-950 border border-white/10">
+                          <span className="text-slate-400">CHECKED</span>{' '}
+                          <span
+                            className={
+                              dailyReceivables.length > 0 &&
+                              checkedCount === dailyReceivables.length
+                                ? 'text-emerald-400'
+                                : 'text-white'
+                            }
+                          >
+                            {checkedCount}/{dailyReceivables.length}
+                          </span>
+                        </span>
+                        <button
+                          onClick={() =>
+                            selectedBranch?.id &&
+                            fetchDailyReceivables(selectedBranch.id)
+                          }
+                          disabled={dailyReceivablesLoading}
+                          title="Refresh"
+                          className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-white"
+                        >
+                          <RefreshCw
+                            size={12}
+                            className={dailyReceivablesLoading ? 'animate-spin' : ''}
+                          />
+                        </button>
+                      </div>
+                    </div>
+
+                    {oldCheques.length > 0 && (
+                      <div className="mb-3 px-4 py-2 rounded-xl bg-slate-950 border border-amber-500/40 text-[11px] font-bold text-amber-400">
+                        ⚠️ {oldCheques.length} cheque
+                        {oldCheques.length !== 1 ? 's' : ''} dated today{' '}
+                        {oldCheques.length !== 1 ? 'were' : 'was'} input on a
+                        previous day ({peso(oldChequeTotal)}). Marked ⚠️ in the
+                        Recorded column.
+                      </div>
+                    )}
+                    <div className="overflow-auto max-h-[220px]">
+                      <table className="w-full text-xs">
+                        <thead className="sticky top-0 bg-slate-950">
+                          <tr className="text-left text-[10px] font-black uppercase tracking-widest text-slate-400">
+                            {sortHeaders.map((h) => (
+                              <th
+                                key={h.key}
+                                onClick={() => toggleReceivablesSort(h.key)}
+                                className={`px-3 py-2 cursor-pointer select-none whitespace-nowrap hover:text-white ${
+                                  h.right ? 'text-right' : ''
+                                } ${
+                                  receivablesSort.key === h.key
+                                    ? 'text-emerald-400'
+                                    : ''
+                                }`}
+                              >
+                                {h.label}
+                                {receivablesSort.key === h.key
+                                  ? receivablesSort.dir === 'asc'
+                                    ? ' ▲'
+                                    : ' ▼'
+                                  : ''}
+                              </th>
+                            ))}
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-white/10">
+                          {dailyReceivables.length === 0 ? (
+                            <tr>
+                              <td
+                                colSpan={9}
+                                className="px-3 py-6 text-center text-slate-400"
+                              >
+                                {dailyReceivablesLoading
+                                  ? 'Loading...'
+                                  : 'No receivables today.'}
+                              </td>
+                            </tr>
+                          ) : (
+                            sortedReceivables.map((p: any) => (
+                              <tr key={p.id} className="hover:bg-slate-900">
+                                <td
+                                  className={`px-3 py-1.5 font-black ${
+                                    methodColor[p.payment_method] ||
+                                    'text-slate-300'
+                                  }`}
+                                >
+                                  {p.payment_method}
+                                </td>
+                                <td className="px-3 py-1.5 font-bold text-slate-200 whitespace-nowrap">
+                                  {p.orders?.client_name ||
+                                    p.customer_name ||
+                                    'LEGACY PAYMENT'}
+                                </td>
+                                <td className="px-3 py-1.5 font-mono text-amber-400 whitespace-nowrap">
+                                  {p.orders?.order_number || '—'}
+                                </td>
+                                <td className="px-3 py-1.5 font-mono text-slate-300 whitespace-nowrap">
+                                  {p.pr_number || '—'}
+                                </td>
+                                <td
+                                  className="px-3 py-1.5 text-slate-300 max-w-[220px] truncate"
+                                  title={p.notes || ''}
+                                >
+                                  {p.notes || '—'}
+                                </td>
+                                <td className="px-3 py-1.5 text-slate-200 whitespace-nowrap">
+                                  {p.created_by_name || p.created_by || '—'}
+                                </td>
+                                <td className="px-3 py-1.5 whitespace-nowrap">
+                                  {p.checked_by ? (
+                                    <span
+                                      className="font-bold text-emerald-400"
+                                      title={
+                                        p.checked_at
+                                          ? new Date(
+                                              p.checked_at
+                                            ).toLocaleString()
+                                          : ''
+                                      }
+                                    >
+                                      ✓ {p.checked_by}
+                                    </span>
+                                  ) : null}
+                                  {p.checked_by &&
+                                    p.checked_by ===
+                                      (profile?.full_name ||
+                                        profile?.email ||
+                                        'Admin') && (
+                                      <button
+                                        onClick={() =>
+                                          handleUndoCheckReceivable(p)
+                                        }
+                                        disabled={!!checkingReceivableId}
+                                        title="Undo your check"
+                                        className="ml-2 px-2 py-0.5 bg-slate-800 hover:bg-slate-700 disabled:bg-slate-700 text-slate-400 hover:text-white text-[10px] font-black rounded-lg"
+                                      >
+                                        {checkingReceivableId === p.id
+                                          ? '...'
+                                          : 'UNDO'}
+                                      </button>
+                                    )}
+                                  {p.checked_by ? null : (
+                                    <button
+                                      onClick={() => handleCheckReceivable(p)}
+                                      disabled={!!checkingReceivableId}
+                                      className="px-2 py-0.5 bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-700 text-white text-[10px] font-black rounded-lg"
+                                    >
+                                      {checkingReceivableId === p.id
+                                        ? '...'
+                                        : 'CHECK'}
+                                    </button>
+                                  )}
+                                </td>
+                                <td className="px-3 py-1.5 font-mono text-slate-400 whitespace-nowrap">
+                                  {p.report_date === today
+                                    ? new Date(p.created_at).toLocaleTimeString(
+                                        [],
+                                        { hour: '2-digit', minute: '2-digit' }
+                                      )
+                                    : (
+                                        <span
+                                          className="font-bold text-amber-400"
+                                          title="Cheque input on a previous day"
+                                        >
+                                          ⚠️ {p.report_date}
+                                        </span>
+                                      )}
+                                </td>
+                                <td className="px-3 py-1.5 text-right font-mono font-bold text-white whitespace-nowrap">
+                                  {peso(Number(p.amount || 0))}
+                                </td>
+                              </tr>
+                            ))
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                );
+              })()}
           </div>
         )}
         {/* Previous 7 Day Report Audit */}
