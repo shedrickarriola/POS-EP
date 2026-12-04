@@ -1,11 +1,5 @@
 'use client';
-import React, {
-  useEffect,
-  useState,
-  useMemo,
-  useLayoutEffect,
-  useRef,
-} from 'react';
+import React, { useEffect, useState, useMemo, useLayoutEffect } from 'react';
 import { supabase } from '@/lib/supabase';
 import { useRouter } from 'next/navigation';
 import {
@@ -108,53 +102,6 @@ const computeItemNameMatchScore = (
 
   return Math.max(tokenScore * 0.9, levScore, 0);
 };
-
-// --- PAGED FETCH HELPER ---
-// Supabase/PostgREST silently caps every response at the project's max_rows
-// (1000 by default), no matter what .limit() asks for. Anything that needs
-// "all matching rows" (Day View month, header totals, staff dropdown) has to
-// page through with .range(). Stops on the first empty page, so it still
-// works if max_rows was lowered below FETCH_CHUNK. `isStale` lets a caller
-// abandon the loop if a newer request has started in the meantime.
-const FETCH_CHUNK = 1000;
-const fetchAllPages = async (
-  makeQuery: () => any,
-  isStale?: () => boolean
-): Promise<any[] | null> => {
-  const rows: any[] = [];
-  let from = 0;
-  for (let guard = 0; guard < 500; guard++) {
-    const { data, error } = await makeQuery().range(
-      from,
-      from + FETCH_CHUNK - 1
-    );
-    if (error) throw error;
-    if (isStale && isStale()) return null;
-    if (!data || data.length === 0) break;
-    rows.push(...data);
-    from += data.length;
-  }
-  return rows;
-};
-
-// Sums the order-level amount columns. Number() guards against numeric
-// columns arriving as strings (which would string-concatenate with +).
-const sumOrderTotals = (rows: any[]) =>
-  (rows || []).reduce(
-    (acc, o) => ({
-      total: acc.total + (Number(o.total_amount) || 0),
-      generic: acc.generic + (Number(o.generic_amt) || 0),
-      branded: acc.branded + (Number(o.branded_amt) || 0),
-    }),
-    { total: 0, generic: 0, branded: 0 }
-  );
-
-// PostgREST's .or() filter string treats commas and parentheses as syntax,
-// so a search like "Juan, Dela Cruz" would break the whole query.
-const sanitizeSearchTerm = (s: string): string =>
-  (s || '').replace(/[,()]/g, ' ').replace(/\s+/g, ' ').trim();
-
-const ORDER_LIST_SELECT = '*, order_items(*, inventory!product_id(item_name))';
 
 // ==================== THEME (LIGHT/DARK) ====================
 // Scoped light-mode overrides, same elevation system as StaffHub/NewOrder/
@@ -324,27 +271,6 @@ export default function SalesOrderList() {
   const [endDate, setEndDate] = useState('');
   const [staffList, setStaffList] = useState<string[]>([]);
   const [selectedStaff, setSelectedStaff] = useState('');
-  // Draft filter values: what's typed/picked in the filter bar but not yet
-  // applied. The applied values above (searchTerm/startDate/endDate/
-  // selectedStaff) only change when Search (or Enter) is pressed, so a
-  // half-typed search or half-set date range never fires a query.
-  const [searchInput, setSearchInput] = useState('');
-  const [startDateInput, setStartDateInput] = useState('');
-  const [endDateInput, setEndDateInput] = useState('');
-  const [selectedStaffInput, setSelectedStaffInput] = useState('');
-  // Bumped by the Search button so pressing it always re-runs the query,
-  // even when the filters didn't change (acts as a refresh).
-  const [refreshKey, setRefreshKey] = useState(0);
-  const [totalsLoading, setTotalsLoading] = useState(false);
-  // Request sequence numbers: only the newest request may write to state,
-  // so a slow older response can't overwrite a newer one.
-  const fetchSeqRef = useRef(0);
-  const totalsSeqRef = useRef(0);
-  // Agent reassignment (office branches only)
-  const [agentList, setAgentList] = useState<any[]>([]);
-  const [isEditingAgent, setIsEditingAgent] = useState<string | null>(null);
-  const [tempAgent, setTempAgent] = useState<string>('');
-  const [isSavingAgent, setIsSavingAgent] = useState(false);
   // Add this near your other useState hooks (like loading, orders, etc.)
   const [justMappedId, setJustMappedId] = useState<string | null>(null);
   // Near your other states (orders, loading, etc.)
@@ -456,7 +382,7 @@ export default function SalesOrderList() {
     const fetchBranches = async () => {
       const { data, error } = await supabase
         .from('branches')
-        .select('id, branch_name, is_office_use')
+        .select('id, branch_name')
         .order('branch_name', { ascending: true });
 
       if (error) {
@@ -662,25 +588,15 @@ export default function SalesOrderList() {
   useEffect(() => {
     async function getStaff() {
       if (!currentBranchId) return;
-      // Paged: a single select stops at 1000 rows, which dropped any staff
-      // who only appear in older orders from the dropdown.
-      let data: any[] | null = null;
-      try {
-        data = await fetchAllPages(() =>
-          supabase
-            .from('orders')
-            .select('created_by')
-            .eq('branch_id', currentBranchId)
-            .order('created_at', { ascending: false })
-        );
-      } catch (err: any) {
-        console.error('Staff list fetch error:', err?.message || err);
-      }
+      const { data } = await supabase
+        .from('orders')
+        .select('created_by')
+        .eq('branch_id', currentBranchId);
 
       if (data) {
         const uniqueStaff = Array.from(
           new Set(data.map((item) => item.created_by).filter(Boolean))
-        ).sort();
+        );
         setStaffList(uniqueStaff as string[]);
       }
     }
@@ -696,86 +612,65 @@ export default function SalesOrderList() {
     return orders; // Order View = already paginated by Supabase
   }, [orders, viewMode]);
 
-  // Builds the orders query with every active filter applied. Shared by the
-  // list fetch and the header totals fetch so both always agree on exactly
-  // which orders are in scope.
-  const buildFilteredOrdersQuery = (select: string, withCount = false) => {
-    let query: any = supabase
-      .from('orders')
-      .select(select, withCount ? { count: 'exact' } : undefined)
-      .eq('branch_id', currentBranchId);
-
-    // Date filters
-    if (startDate) query = query.gte('created_date_pht', startDate);
-    if (endDate) query = query.lte('created_date_pht', endDate);
-
-    // DAY VIEW with no explicit dates — scope to the month being browsed
-    if (viewMode === 'days' && !startDate && !endDate) {
-      const year = currentMonth.getFullYear();
-      const month = String(currentMonth.getMonth() + 1).padStart(2, '0');
-      const lastDay = new Date(year, currentMonth.getMonth() + 1, 0).getDate();
-
-      query = query
-        .gte('created_date_pht', `${year}-${month}-01`)
-        .lte(
-          'created_date_pht',
-          `${year}-${month}-${String(lastDay).padStart(2, '0')}`
-        );
-    }
-
-    // Text search (Reference / Client) — now applies in both views
-    const term = sanitizeSearchTerm(searchTerm);
-    if (term) {
-      query = query.or(
-        `order_number.ilike.%${term}%,client_name.ilike.%${term}%`
-      );
-    }
-
-    // Staff filter (was in the dependency list but never actually applied)
-    if (selectedStaff) query = query.eq('created_by', selectedStaff);
-
-    return query;
-  };
-
   const fetchData = async () => {
     if (!currentBranchId) return;
-    const seq = ++fetchSeqRef.current;
-    const isStale = () => seq !== fetchSeqRef.current;
     setLoading(true);
 
     try {
+      let query = supabase
+        .from('orders')
+        .select('*, order_items(*, inventory!product_id(item_name))', {
+          count: 'exact',
+        })
+        .eq('branch_id', currentBranchId);
+
+      // Date filters
+      if (startDate) query = query.gte('created_date_pht', startDate);
+      if (endDate) query = query.lte('created_date_pht', endDate);
+
       if (viewMode === 'orders') {
         // ORDER VIEW — clean server-side pagination
+        if (searchTerm) {
+          query = query.or(
+            `order_number.ilike.%${searchTerm}%,client_name.ilike.%${searchTerm}%`
+          );
+        }
         const from = currentPage * pageSize;
-        const { data, error, count } = await buildFilteredOrdersQuery(
-          ORDER_LIST_SELECT,
-          true
-        )
+        query = query
           .order('created_at', { ascending: false })
           .range(from, from + pageSize - 1);
-        if (error) throw error;
-        if (isStale()) return;
-
-        setOrders(data || []);
-        setTotalCount(count ?? data?.length ?? 0);
       } else {
-        // DAY VIEW — full month, paged past the 1000-row API cap
-        const data = await fetchAllPages(
-          () =>
-            buildFilteredOrdersQuery(ORDER_LIST_SELECT)
-              .order('created_date_pht', { ascending: false })
-              .order('id', { ascending: true }),
-          isStale
-        );
-        if (data === null || isStale()) return;
+        // DAY VIEW — full month, no artificial limit
+        if (!startDate && !endDate) {
+          const year = currentMonth.getFullYear();
+          const month = String(currentMonth.getMonth() + 1).padStart(2, '0');
+          const lastDay = new Date(
+            year,
+            currentMonth.getMonth() + 1,
+            0
+          ).getDate();
 
-        setOrders(data);
-        setTotalCount(data.length);
+          query = query
+            .gte('created_date_pht', `${year}-${month}-01`)
+            .lte(
+              'created_date_pht',
+              `${year}-${month}-${String(lastDay).padStart(2, '0')}`
+            );
+        }
+        query = query
+          .order('created_date_pht', { ascending: false })
+          .limit(20000);
       }
+
+      const { data, error, count } = await query;
+      if (error) throw error;
+
+      setOrders(data || []);
+      setTotalCount(count || data?.length || 0);
     } catch (err) {
-      if (!isStale()) console.error('Fetch Error:', err);
+      console.error('Fetch Error:', err);
     } finally {
-      if (!isStale()) setLoading(false);
+      setLoading(false);
     }
   };
   useEffect(() => {
@@ -789,80 +684,7 @@ export default function SalesOrderList() {
     endDate,
     selectedStaff,
     currentBranchId,
-    refreshKey,
   ]);
-
-  // HEADER TOTALS (Order View): sums every order matching the filters, not
-  // just the 30 on the current page. Only pulls the three amount columns.
-  // Day View totals come straight from the loaded month (see pageMetrics).
-  const fetchTotals = async () => {
-    if (!currentBranchId || viewMode !== 'orders') return;
-    const seq = ++totalsSeqRef.current;
-    const isStale = () => seq !== totalsSeqRef.current;
-    setTotalsLoading(true);
-    try {
-      const rows = await fetchAllPages(
-        () =>
-          buildFilteredOrdersQuery('id, total_amount, generic_amt, branded_amt')
-            .order('id', { ascending: true }),
-        isStale
-      );
-      if (rows === null || isStale()) return;
-      setSearchTotals(sumOrderTotals(rows));
-    } catch (err: any) {
-      if (!isStale()) console.error('Totals Fetch Error:', err?.message || err);
-    } finally {
-      if (!isStale()) setTotalsLoading(false);
-    }
-  };
-  useEffect(() => {
-    if (currentBranchId && viewMode === 'orders') fetchTotals();
-  }, [
-    viewMode,
-    searchTerm,
-    startDate,
-    endDate,
-    selectedStaff,
-    currentBranchId,
-    refreshKey,
-  ]);
-
-  // SEARCH BUTTON: commits the draft filter values and re-runs the query.
-  const applyFilters = () => {
-    let nextStart = startDateInput;
-    let nextEnd = endDateInput;
-    // A reversed range would always return nothing — swap it instead.
-    if (nextStart && nextEnd && nextStart > nextEnd) {
-      [nextStart, nextEnd] = [nextEnd, nextStart];
-      setStartDateInput(nextStart);
-      setEndDateInput(nextEnd);
-    }
-    setSearchTerm(searchInput.trim());
-    setStartDate(nextStart);
-    setEndDate(nextEnd);
-    setSelectedStaff(selectedStaffInput);
-    setCurrentPage(0);
-    setRefreshKey((k) => k + 1);
-  };
-
-  const resetFilters = () => {
-    setSearchInput('');
-    setStartDateInput('');
-    setEndDateInput('');
-    setSelectedStaffInput('');
-    setSearchTerm('');
-    setStartDate('');
-    setEndDate('');
-    setSelectedStaff('');
-    setCurrentPage(0);
-  };
-
-  // True when the filter bar has edits that haven't been searched yet.
-  const hasPendingFilters =
-    searchInput.trim() !== searchTerm ||
-    startDateInput !== startDate ||
-    endDateInput !== endDate ||
-    selectedStaffInput !== selectedStaff;
   // 1. UPDATED CHANGE DATE LOGIC
   // Inside SalesOrderList component, add these states:
   const [isEditingDate, setIsEditingDate] = useState<string | null>(null);
@@ -1026,44 +848,6 @@ export default function SalesOrderList() {
     }
   };
 
-  // 3. CHANGE AGENT (office branches only)
-  // orders.agent holds the agent's name; an empty selection saves NULL,
-  // which the office reports treat as MAIN OFFICE (no agent). Agent only
-  // affects attribution, not stock or daily sales totals, so no RPCs are
-  // needed and the row is updated in place instead of reloading the page.
-  const handleChangeAgent = async (order: any, newAgent: string) => {
-    const nextAgent = newAgent ? newAgent : null;
-    if ((order.agent || null) === nextAgent) {
-      setIsEditingAgent(null);
-      return;
-    }
-
-    setIsSavingAgent(true);
-    try {
-      const { error } = await supabase
-        .from('orders')
-        .update({ agent: nextAgent })
-        .eq('id', order.id);
-      if (error) throw error;
-
-      setOrders((prev) =>
-        prev.map((o) => (o.id === order.id ? { ...o, agent: nextAgent } : o))
-      );
-      setIsEditingAgent(null);
-      const flagId = `${order.id}-agent`;
-      setSuccessId(flagId);
-      setTimeout(
-        () => setSuccessId((prev) => (prev === flagId ? null : prev)),
-        1500
-      );
-    } catch (err: any) {
-      console.error('Agent update failed:', err);
-      alert(`Agent update failed: ${err.message || 'Check RLS permissions'}`);
-    } finally {
-      setIsSavingAgent(false);
-    }
-  };
-
   const [suggestions, setSuggestions] = useState<{ [key: string]: any[] }>({});
 
   const getSuggestions = async (item: any, branchId: string) => {
@@ -1106,111 +890,6 @@ export default function SalesOrderList() {
 
   // Verification Helper button (Day View) is restricted to the auditor role
   const isAuditor = currentUser?.auditor === true;
-
-  // --- AGENT REASSIGNMENT (office branches only) ---
-  const isOfficeBranch = !!availableBranches.find(
-    (b) => String(b.id) === String(currentBranchId)
-  )?.is_office_use;
-  const canChangeAgent = isOfficeBranch && canVerify;
-
-  // Loads every profile flagged is_agent, only when viewing an office branch.
-  useEffect(() => {
-    if (!isOfficeBranch) {
-      setAgentList([]);
-      return;
-    }
-    let cancelled = false;
-    (async () => {
-      const { data, error } = await supabase
-        .from('profiles')
-        .select('id, full_name, email')
-        .eq('is_agent', true)
-        .order('full_name', { ascending: true });
-      if (cancelled) return;
-      if (error) {
-        console.error('Error loading agents:', error);
-        setAgentList([]);
-      } else {
-        setAgentList(data || []);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [isOfficeBranch]);
-
-  // Agent names for the dropdown. If an order already carries a name that
-  // isn't in the agent list (renamed / no longer flagged), it's kept as an
-  // option so opening the editor never silently changes it.
-  const getAgentOptions = (currentAgent?: string | null): string[] => {
-    const names = Array.from(
-      new Set(
-        agentList
-          .map((a: any) => (a.full_name || a.email || '').trim())
-          .filter(Boolean)
-      )
-    ) as string[];
-    if (currentAgent && !names.includes(currentAgent)) {
-      return [currentAgent, ...names];
-    }
-    return names;
-  };
-
-  // Shared inline editor (select + save/cancel) used by both views.
-  const renderAgentEditor = (order: any) => (
-    <div
-      onClick={(e) => e.stopPropagation()}
-      className="flex items-center gap-1 bg-slate-900 p-1.5 rounded-lg border border-amber-500/50 shadow-lg shadow-amber-500/10"
-    >
-      <UserCheck size={12} className="text-amber-400 shrink-0" />
-      <select
-        value={tempAgent}
-        disabled={isSavingAgent}
-        autoFocus
-        onChange={(e) => setTempAgent(e.target.value)}
-        className="bg-slate-900 text-amber-400 text-[10px] font-bold outline-none w-36 cursor-pointer disabled:opacity-50"
-      >
-        <option value="" className="bg-slate-900 text-slate-400">
-          Main Office (No Agent)
-        </option>
-        {getAgentOptions(order.agent).map((name) => (
-          <option key={name} value={name} className="bg-slate-900 text-white">
-            {name}
-          </option>
-        ))}
-      </select>
-      <button
-        disabled={isSavingAgent}
-        onClick={(e) => {
-          e.stopPropagation();
-          handleChangeAgent(order, tempAgent);
-        }}
-        className="text-emerald-500 p-1 hover:bg-emerald-500/20 rounded disabled:opacity-50"
-      >
-        {isSavingAgent ? (
-          <Loader2 size={14} className="animate-spin" />
-        ) : (
-          <Check size={14} strokeWidth={3} />
-        )}
-      </button>
-      {!isSavingAgent && (
-        <button
-          onClick={(e) => {
-            e.stopPropagation();
-            setIsEditingAgent(null);
-          }}
-          className="text-red-500 p-1"
-        >
-          <XCircle size={14} />
-        </button>
-      )}
-    </div>
-  );
-
-  const startEditingAgent = (order: any) => {
-    setIsEditingAgent(order.id);
-    setTempAgent(order.agent || '');
-  };
 
   // --- VERIFICATION HELPER LOGIC (Auditor-only, Day View) ---
   const openVerificationHelper = () => {
@@ -1565,35 +1244,15 @@ export default function SalesOrderList() {
 
   // 5. METRICS CALCULATION (Retained from ol3526.txt)
   const pageMetrics = useMemo(() => {
-    return sumOrderTotals(orders);
+    return orders.reduce(
+      (acc, o) => ({
+        total: acc.total + (o.total_amount || 0),
+        generic: acc.generic + (o.generic_amt || 0),
+        branded: acc.branded + (o.branded_amt || 0),
+      }),
+      { total: 0, generic: 0, branded: 0 }
+    );
   }, [orders]);
-
-  // Day View already loads every order in scope (whole month or the chosen
-  // date range), so its header totals are simply the sum of what's loaded.
-  // Order View totals come from fetchTotals (all pages, not just this one).
-  useEffect(() => {
-    if (viewMode === 'days') setSearchTotals(pageMetrics);
-  }, [viewMode, pageMetrics]);
-
-  // Small caption under the totals so it's clear what they cover.
-  const totalsScopeLabel = useMemo(() => {
-    const parts: string[] = [];
-    if (startDate || endDate) {
-      parts.push(`${startDate || 'Start'} → ${endDate || 'Today'}`);
-    } else if (viewMode === 'days') {
-      parts.push(
-        currentMonth.toLocaleString('default', {
-          month: 'long',
-          year: 'numeric',
-        })
-      );
-    } else {
-      parts.push('All Dates');
-    }
-    if (selectedStaff) parts.push(selectedStaff.split('@')[0]);
-    if (searchTerm) parts.push(`"${searchTerm}"`);
-    return parts.join(' · ');
-  }, [startDate, endDate, viewMode, currentMonth, selectedStaff, searchTerm]);
 
   return (
     <div
@@ -2020,52 +1679,31 @@ export default function SalesOrderList() {
             <p className="text-[8px] font-black text-blue-500/70 uppercase tracking-widest mb-1">
               Generic
             </p>
-            <p
-              className={`text-base font-black text-slate-100 font-mono transition-opacity ${
-                totalsLoading ? 'opacity-40' : ''
-              }`}
-            >
-              ₱{searchTotals.generic.toLocaleString(undefined, { maximumFractionDigits: 2 })}
+            <p className="text-base font-black text-slate-100 font-mono">
+              ₱{searchTotals.generic.toLocaleString()}
             </p>
           </div>
           <div className="bg-slate-900/50 border border-white/5 p-3 rounded-xl flex-1 lg:flex-none lg:min-w-[150px]">
             <p className="text-[8px] font-black text-purple-500/70 uppercase tracking-widest mb-1">
               Branded
             </p>
-            <p
-              className={`text-base font-black text-slate-100 font-mono transition-opacity ${
-                totalsLoading ? 'opacity-40' : ''
-              }`}
-            >
-              ₱{searchTotals.branded.toLocaleString(undefined, { maximumFractionDigits: 2 })}
+            <p className="text-base font-black text-slate-100 font-mono">
+              ₱{searchTotals.branded.toLocaleString()}
             </p>
           </div>
           <div className="bg-emerald-500/5 border border-emerald-500/20 p-3 rounded-xl flex-1 lg:flex-none lg:min-w-[180px]">
             <p className="text-[8px] font-black text-emerald-500 uppercase tracking-widest mb-1 flex items-center gap-1.5">
               <Calculator size={10} /> Grand Total
-              {totalsLoading && (
-                <Loader2 size={10} className="animate-spin text-emerald-500" />
-              )}
             </p>
-            <p
-              className={`text-base font-black text-emerald-400 font-mono transition-opacity ${
-                totalsLoading ? 'opacity-40' : ''
-              }`}
-            >
-              ₱{searchTotals.total.toLocaleString(undefined, { maximumFractionDigits: 2 })}
-            </p>
-            <p
-              className="text-[8px] text-slate-500 font-mono uppercase tracking-wider mt-1 truncate max-w-[220px]"
-              title={totalsScopeLabel}
-            >
-              {totalsScopeLabel}
+            <p className="text-base font-black text-emerald-400 font-mono">
+              ₱{searchTotals.total.toLocaleString()}
             </p>
           </div>
         </div>
       </div>
 
       {/* SEARCH & FILTERS (Exact UI from ol3526.txt) */}
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-8 gap-3 mb-6">
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-7 gap-3 mb-6">
         <div className="relative lg:col-span-2">
           <Search
             className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-600"
@@ -2075,10 +1713,10 @@ export default function SalesOrderList() {
             type="text"
             placeholder="Search Reference or Client..."
             className="w-full bg-slate-900/80 border border-white/5 rounded-xl py-2.5 pl-9 pr-4 text-xs focus:border-blue-500/50 outline-none transition-all font-mono placeholder:text-slate-700"
-            value={searchInput}
-            onChange={(e) => setSearchInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') applyFilters();
+            value={searchTerm}
+            onChange={(e) => {
+              setSearchTerm(e.target.value);
+              setCurrentPage(0);
             }}
           />
         </div>
@@ -2089,8 +1727,11 @@ export default function SalesOrderList() {
           />
           <select
             className="w-full bg-slate-900/80 border border-white/5 rounded-xl py-2.5 pl-9 pr-4 text-[10px] font-black uppercase outline-none focus:border-blue-500/50 appearance-none text-slate-400 cursor-pointer"
-            value={selectedStaffInput}
-            onChange={(e) => setSelectedStaffInput(e.target.value)}
+            value={selectedStaff}
+            onChange={(e) => {
+              setSelectedStaff(e.target.value);
+              setCurrentPage(0);
+            }}
           >
             <option value="">All Staff</option>
             {staffList.map((email) => (
@@ -2105,10 +1746,10 @@ export default function SalesOrderList() {
           <input
             type="date"
             className="bg-transparent text-[10px] font-bold uppercase outline-none w-full text-slate-400 py-2.5"
-            value={startDateInput}
-            onChange={(e) => setStartDateInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') applyFilters();
+            value={startDate}
+            onChange={(e) => {
+              setStartDate(e.target.value);
+              setCurrentPage(0);
             }}
           />
           <span className="text-slate-800 text-[10px] font-black tracking-widest">
@@ -2117,36 +1758,21 @@ export default function SalesOrderList() {
           <input
             type="date"
             className="bg-transparent text-[10px] font-bold uppercase outline-none w-full text-slate-400 py-2.5"
-            value={endDateInput}
-            onChange={(e) => setEndDateInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') applyFilters();
+            value={endDate}
+            onChange={(e) => {
+              setEndDate(e.target.value);
+              setCurrentPage(0);
             }}
           />
         </div>
         <button
-          onClick={applyFilters}
-          disabled={loading && !hasPendingFilters}
-          title={
-            hasPendingFilters
-              ? 'Apply the new filters'
-              : 'Re-run the current search'
-          }
-          className={`rounded-xl text-[10px] font-black uppercase tracking-widest flex items-center justify-center gap-2 transition-all px-4 py-2.5 text-white disabled:opacity-60 ${
-            hasPendingFilters
-              ? 'bg-blue-600 hover:bg-blue-500 shadow-lg shadow-blue-900/30 ring-2 ring-blue-400/40'
-              : 'bg-blue-600/80 hover:bg-blue-500'
-          }`}
-        >
-          {loading ? (
-            <Loader2 size={14} className="animate-spin" />
-          ) : (
-            <Search size={14} />
-          )}
-          Search
-        </button>
-        <button
-          onClick={resetFilters}
+          onClick={() => {
+            setSearchTerm('');
+            setStartDate('');
+            setEndDate('');
+            setSelectedStaff('');
+            setCurrentPage(0);
+          }}
           className="bg-slate-800 hover:bg-slate-700 border border-white/5 rounded-xl text-[10px] font-black uppercase tracking-widest flex items-center justify-center gap-2 transition-all px-4"
         >
           <XCircle size={14} /> Reset
@@ -2242,20 +1868,6 @@ export default function SalesOrderList() {
                         </td>
                         <td className="p-4 font-black uppercase text-[10px] text-slate-300 tracking-tight">
                           {order.client_name || 'Walk-in'}
-                          {isOfficeBranch && (
-                            <div
-                              className={`mt-0.5 flex items-center gap-1 text-[8px] tracking-wider transition-colors duration-500 ${
-                                successId === `${order.id}-agent`
-                                  ? 'text-emerald-400'
-                                  : order.agent
-                                  ? 'text-amber-400/80'
-                                  : 'text-slate-600'
-                              }`}
-                            >
-                              <UserCheck size={9} />
-                              {order.agent || 'Main Office'}
-                            </div>
-                          )}
                         </td>
                         <td className="p-4 text-center">
                           <span className="bg-slate-800 text-slate-500 px-2 py-1 rounded text-[8px] font-black uppercase">
@@ -2530,52 +2142,6 @@ export default function SalesOrderList() {
                                         )}
                                       </div>
                                     </>
-                                  )}
-
-                                  {/* AGENT REASSIGNMENT (office branches only) */}
-                                  {canChangeAgent && (
-                                    <div className="flex items-center gap-2">
-                                      {isEditingAgent === order.id ? (
-                                        renderAgentEditor(order)
-                                      ) : (
-                                        <button
-                                          onClick={(e) => {
-                                            e.stopPropagation();
-                                            startEditingAgent(order);
-                                          }}
-                                          className={`group flex items-center gap-2 px-3 py-1.5 rounded-xl transition-all duration-500 border 
-        ${
-          successId === `${order.id}-agent`
-            ? 'bg-emerald-500/10 border-emerald-500/50 text-emerald-400 shadow-[0_0_15px_rgba(16,185,129,0.2)]'
-            : 'bg-slate-800/50 border-white/5 text-slate-400 hover:border-amber-500/30 hover:text-white'
-        }`}
-                                        >
-                                          {successId === `${order.id}-agent` ? (
-                                            <>
-                                              <CheckCircle2
-                                                size={12}
-                                                className="animate-bounce"
-                                              />
-                                              <span className="text-[9px] font-black uppercase tracking-tighter">
-                                                Updated!
-                                              </span>
-                                            </>
-                                          ) : (
-                                            <>
-                                              <UserCheck
-                                                size={12}
-                                                className="text-amber-500 group-hover:scale-110 transition-transform"
-                                              />
-                                              <span className="text-[9px] font-black uppercase tracking-widest">
-                                                {order.agent
-                                                  ? `Agent: ${order.agent}`
-                                                  : 'Assign Agent'}
-                                              </span>
-                                            </>
-                                          )}
-                                        </button>
-                                      )}
-                                    </div>
                                   )}
                                 </div>
                               </div>
@@ -2992,28 +2558,6 @@ export default function SalesOrderList() {
                                           {so.created_by || 'System'}
                                         </span>
                                       </div>
-                                      {isOfficeBranch && (
-                                        <div
-                                          className={`text-[9px] font-bold flex items-center gap-1 mt-0.5 transition-colors duration-500 ${
-                                            successId === `${so.id}-agent`
-                                              ? 'text-emerald-400'
-                                              : so.agent
-                                              ? 'text-amber-400/80'
-                                              : 'text-slate-600'
-                                          }`}
-                                        >
-                                          <UserCheck
-                                            size={10}
-                                            className="opacity-70"
-                                          />
-                                          <span
-                                            className="truncate w-24"
-                                            title={so.agent || 'Main Office'}
-                                          >
-                                            {so.agent || 'Main Office'}
-                                          </span>
-                                        </div>
-                                      )}
                                     </td>
                                   )}
 
@@ -3170,10 +2714,6 @@ export default function SalesOrderList() {
                                                 <XCircle size={16} />
                                               </button>
                                             </div>
-                                          ) : /* 2b. AGENT EDIT MODE (office only) */
-                                          canChangeAgent &&
-                                            isEditingAgent === so.id ? (
-                                            renderAgentEditor(so)
                                           ) : (
                                             /* 3. DEFAULT STATE (Icons) */
                                             <div className="flex justify-end gap-1.5 opacity-40 group-hover/row:opacity-100 transition-opacity">
@@ -3223,23 +2763,6 @@ export default function SalesOrderList() {
                                               >
                                                 <Store size={18} />
                                               </button>
-
-                                              {canChangeAgent && (
-                                                <button
-                                                  title="Change Agent"
-                                                  onClick={(e) => {
-                                                    e.stopPropagation();
-                                                    startEditingAgent(so);
-                                                  }}
-                                                  className={`p-2 bg-slate-950 border rounded-lg hover:text-amber-400 transition-colors ${
-                                                    successId === `${so.id}-agent`
-                                                      ? 'border-emerald-500/50 text-emerald-400'
-                                                      : 'border-white/5'
-                                                  }`}
-                                                >
-                                                  <UserCheck size={18} />
-                                                </button>
-                                              )}
                                             </div>
                                           )}
                                         </div>
@@ -3286,17 +2809,7 @@ export default function SalesOrderList() {
       {/* FOOTER NAVIGATION */}
       <div className="flex flex-col sm:flex-row justify-between items-center px-2 gap-4 mt-6">
         <p className="text-[9px] font-black text-slate-700 uppercase tracking-widest">
-          {/* Was a second "TOTAL_SOs" (page count) that disagreed with the
-              real total beside it — now labelled for what it actually is. */}
-          {loading
-            ? 'SYNCING...'
-            : viewMode === 'orders'
-            ? orders.length > 0
-              ? `SHOWING: ${currentPage * pageSize + 1}–${
-                  currentPage * pageSize + orders.length
-                }`
-              : 'SHOWING: 0'
-            : `DAYS: ${daySummary.length}`}
+          {loading ? 'SYNCING...' : `TOTAL_SOs: ${orders.length}`}
         </p>
 
         {/* FOOTER NAVIGATION */}
@@ -3308,9 +2821,7 @@ export default function SalesOrderList() {
           <div className="flex items-center gap-2">
             {/* PREVIOUS BUTTON */}
             <button
-              disabled={
-                loading || (viewMode === 'orders' && currentPage === 0)
-              }
+              disabled={loading}
               onClick={() => {
                 if (viewMode === 'orders') {
                   setCurrentPage((p) => Math.max(0, p - 1));
@@ -3358,11 +2869,7 @@ export default function SalesOrderList() {
 
             {/* NEXT BUTTON */}
             <button
-              disabled={
-                loading ||
-                (viewMode === 'orders' &&
-                  currentPage + 1 >= Math.ceil(totalCount / pageSize))
-              }
+              disabled={loading}
               onClick={() => {
                 if (viewMode === 'orders') {
                   setCurrentPage((p) => p + 1);
