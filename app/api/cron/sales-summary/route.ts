@@ -25,6 +25,55 @@ export async function GET(request: Request) {
     // daily_payments.created_by can hold a profile id (like purchase_orders.created_by) or an email
     // (like orders.created_by) — both resolve to the person's full name from profiles. An email with no
     // profile shows as-is; an unmatched id shows "Unknown user"; nothing on file shows "—".
+    // ── Per-cell collection breakdown (quota checkers: Daily, Weekly, Monthly, Yearly) ──
+    // Splits each payment into its GENERIC-NET share by method (what quotas count: generic − discount)
+    // and its BRANDED share, which never counts. Callers pass non-PDC payments only (PDCs are shown
+    // separately). Lines: Cash / Online / Cheque = generic-net share by method; Other = any other method
+    // (never counted); Branded = branded share of the payment (never counted); No SO = payment with no
+    // linked SO (can't be split, never counted). The ✓ lines always add up to the cell's counted figure.
+    type CellBreakdown = { cash: number; online: number; cheque: number; other: number; branded: number; noSo: number };
+    const emptyCellBreakdown = (): CellBreakdown => ({ cash: 0, online: 0, cheque: 0, other: 0, branded: 0, noSo: 0 });
+    const addToCellBreakdown = (bd: CellBreakdown, p: any) => {
+      const amt = Number(p?.amount || 0);
+      const ord = p?.orders as any;
+      const oGen = Number(ord?.generic_amt || 0);
+      const oBrd = Number(ord?.branded_amt || 0);
+      const oDisc = Number(ord?.discount_total || 0);
+      const oNet = oGen + oBrd - oDisc;
+      if (!ord || oNet <= 0) {
+        bd.noSo += amt;
+        return;
+      }
+      const genNet = amt * ((oGen - oDisc) / oNet);
+      bd.branded += amt * (oBrd / oNet);
+      const method = (p.payment_method || 'CASH').toUpperCase();
+      if (method === 'CASH') bd.cash += genNet;
+      else if (method === 'ONLINE') bd.online += genNet;
+      else if (method === 'CHEQUE') bd.cheque += genNet;
+      else bd.other += genNet;
+    };
+    // chequeCounts: true for agents (dated cheques count), false for the OFFICE row (cash + online only).
+    // dark: true for the dark Weekly/Monthly tables, false for the light Daily/Yearly ones.
+    const cellBreakdownHtml = (bd: CellBreakdown, chequeCounts: boolean, fmtFn: (n: number) => string, dark = true) => {
+      const muted = dark ? '#64748b' : '#94a3b8';
+      const lines: string[] = [];
+      const add = (label: string, amt: number, counted: boolean) => {
+        if (Math.abs(amt) < 0.005) return;
+        const mark = counted ? '<span style="color:#10b981;">✓</span>' : '<span style="color:#ef4444;">✗</span>';
+        const amtStyle = counted ? '' : `color:${muted};text-decoration:line-through;`;
+        lines.push(`<div style="white-space:nowrap;"><span style="color:${muted};">${label}</span> <span style="${amtStyle}">${fmtFn(amt)}</span> ${mark}</div>`);
+      };
+      add('Cash', bd.cash, true);
+      add('Online', bd.online, true);
+      add('Cheque', bd.cheque, chequeCounts);
+      add('Other', bd.other, false);
+      add('Branded', bd.branded, false);
+      add('No SO', bd.noSo, false);
+      return lines.length
+        ? `<div style="display:inline-block;margin-top:4px;font-size:8px;font-weight:400;line-height:1.45;text-align:right;">${lines.join('')}</div>`
+        : '';
+    };
+
     const paymentInputKey = (p: any): string | null => p?.created_by || p?.recorded_by || p?.encoded_by || null;
     const buildPaymentInputByLookup = async (payments: any[]) => {
       const keys = [...new Set((payments || []).map(paymentInputKey).filter(Boolean))] as string[];
@@ -1013,14 +1062,15 @@ export async function GET(request: Request) {
             const oNet = oGen + oBrd - oDisc;
             return p.orders && oNet > 0 ? Number(p.amount || 0) * ((oGen - oDisc) / oNet) : 0;
           };
-          const agentTodayMap = new Map<string, { name: string; counted: number; officeCounted: number; pdc: number; pdcFull: number; collected: number }>();
+          const agentTodayMap = new Map<string, { name: string; counted: number; officeCounted: number; pdc: number; pdcFull: number; collected: number; bd: CellBreakdown }>();
+          const officeBdToday = emptyCellBreakdown(); // per-cell breakdown for the OFFICE row (all agents combined)
           (allPaymentsRaw || [])
             .filter((p: any) => !isOfficePayment(p))
             .forEach((p: any) => {
               const display = (p.orders?.agent || 'MAIN OFFICE').trim();
               const key = display.toUpperCase();
               if (!agentTodayMap.has(key))
-                agentTodayMap.set(key, { name: dailyQuotaMap.get(key)?.name || display, counted: 0, officeCounted: 0, pdc: 0, pdcFull: 0, collected: 0 });
+                agentTodayMap.set(key, { name: dailyQuotaMap.get(key)?.name || display, counted: 0, officeCounted: 0, pdc: 0, pdcFull: 0, collected: 0, bd: emptyCellBreakdown() });
               const e = agentTodayMap.get(key)!;
               if (isPostDatedCheque(p)) {
                 // PDC: not included in Collected or the quota — tracked separately
@@ -1029,6 +1079,8 @@ export async function GET(request: Request) {
                 return;
               }
               e.collected += Number(p.amount || 0);
+              addToCellBreakdown(e.bd, p);
+              addToCellBreakdown(officeBdToday, p);
               if (isQuotaCountableToday(p)) e.counted += genNetOfPayment(p);
               if (isOfficeQuotaCountableToday(p)) e.officeCounted += genNetOfPayment(p);
             });
@@ -1051,6 +1103,7 @@ export async function GET(request: Request) {
             collected: agentQuotaTodayRows.reduce((s, r) => s + r.collected, 0),
             pdc: agentQuotaTodayRows.reduce((s, r) => s + r.pdc, 0),
             pdcFull: agentQuotaTodayRows.reduce((s, r) => s + r.pdcFull, 0),
+            bd: officeBdToday,
             dailyQuota: officeDailyQuotaToday,
             hit: officeHitToday,
             earned: officeHitToday ? OFFICE_DAILY_INCENTIVE : 0,
@@ -1581,7 +1634,7 @@ export async function GET(request: Request) {
                             <tr style="background:${rowBg};border-bottom:1px solid #f1f5f9;">
                               <td style="padding:9px 10px;font-weight:700;color:#111827;">${r.name}<br><span style="font-weight:400;font-size:10px;color:#6b7280;">${r.dailyQuota > 0 ? `Daily quota ₱${r.dailyQuota.toLocaleString(undefined, { maximumFractionDigits: 2 })}` : 'No quota set'}</span></td>
                               <td style="padding:9px 10px;text-align:right;color:#6b7280;">₱${r.collected.toLocaleString(undefined, { maximumFractionDigits: 2 })}</td>
-                              <td style="padding:9px 10px;text-align:right;font-weight:800;color:#0f766e;">₱${r.counted.toLocaleString(undefined, { maximumFractionDigits: 2 })}${r.pdcFull > 0 ? `<br><span style="font-weight:400;font-size:10px;color:#d97706;">PDC not included: ₱${r.pdcFull.toLocaleString(undefined, { maximumFractionDigits: 2 })}</span>` : ''}</td>
+                              <td style="padding:9px 10px;text-align:right;font-weight:800;color:#0f766e;">₱${r.counted.toLocaleString(undefined, { maximumFractionDigits: 2 })}<br>${cellBreakdownHtml(r.bd, !r.isOffice, (n: number) => `₱${n.toLocaleString(undefined, { maximumFractionDigits: 2 })}`, false)}${r.pdcFull > 0 ? `<br><span style="font-weight:400;font-size:10px;color:#d97706;">PDC not included: ₱${r.pdcFull.toLocaleString(undefined, { maximumFractionDigits: 2 })}</span>` : ''}</td>
                               <td style="padding:9px 10px;text-align:center;">${status}</td>
                               <td style="padding:9px 10px;text-align:right;font-weight:900;color:#854d0e;background:#fefce8;">${r.earned > 0 ? `₱${r.earned.toLocaleString()}` : '—'}</td>
                             </tr>`;
@@ -1594,7 +1647,7 @@ export async function GET(request: Request) {
                       </tbody>
                     </table>
                   </div>
-                  <p style="margin:8px 2px 0 2px;color:#94a3b8;font-size:10px;line-height:1.5;">Counts only the generic-net part of today's collections (generic − discount; branded never counts). Cash, online and dated cheques count; post-dated cheques don't. Office accounts and payments with no linked SO are excluded. Agent daily quota = weekly quota ÷ 6 (Mon–Sat). <strong>OFFICE</strong> row = everyone's generic-net <strong>cash + online</strong> collections combined vs the branch's daily generic quota (Mon–Sat) — cheques don't count for the office, only for agents. The ₱${OFFICE_DAILY_INCENTIVE} is paid out with the Saturday Weekly Report.</p>
+                  <p style="margin:8px 2px 0 2px;color:#94a3b8;font-size:10px;line-height:1.5;">Counts only the generic-net part of today's collections (generic − discount; branded never counts). Under each counted amount: its generic net by method (✓ counted, ✗ not) plus the branded part that was left out — the ✓ lines add up to the counted amount. Cash, online and dated cheques count; post-dated cheques don't. Office accounts and payments with no linked SO are excluded. Agent daily quota = weekly quota ÷ 6 (Mon–Sat). <strong>OFFICE</strong> row = everyone's generic-net <strong>cash + online</strong> collections combined vs the branch's daily generic quota (Mon–Sat) — cheques don't count for the office, only for agents. The ₱${OFFICE_DAILY_INCENTIVE} is paid out with the Saturday Weekly Report.</p>
                 </div>
                 `
                     : ''
@@ -3967,6 +4020,18 @@ export async function GET(request: Request) {
               addToBreakdown(officeBreakdown, p);
             });
           breakdownByKey.set('OFFICE_ROW', officeBreakdown);
+
+          // Per-cell breakdown for each day cell (non-PDC payments; OFFICE_ROW = everyone combined)
+          const cellBdW = new Map<string, CellBreakdown>();
+          (paymentsData || [])
+            .filter((p: any) => !isOfficePayment(p) && !isPdc(p) && weekDates.includes(p.report_date))
+            .forEach((p: any) => {
+              const k = ((p.orders as any)?.agent || 'MAIN OFFICE').trim().toUpperCase();
+              for (const ck of [`${k}|${p.report_date}`, `OFFICE_ROW|${p.report_date}`]) {
+                if (!cellBdW.has(ck)) cellBdW.set(ck, emptyCellBreakdown());
+                addToCellBreakdown(cellBdW.get(ck)!, p);
+              }
+            });
           // marks=false (TOTAL row): amounts only, since cheques count for some rows and not others
           const breakdownCellHtml = (key: string, chequeCounts: boolean, marks = true) => {
             const bd = breakdownByKey.get(key) || emptyBreakdown();
@@ -4565,7 +4630,7 @@ export async function GET(request: Request) {
                         const working = isWorkingDay(weekDates[di]);
                         const color = !hasQuota || !working ? '#64748b' : r.dayHits[di] ? '#10b981' : net !== 0 ? '#ef4444' : '#475569';
                         const txt = net !== 0 ? fmt(net) : '—';
-                        return `<td style="padding:6px; text-align:center; font-family:monospace; font-size:10px; font-weight:${r.dayHits[di] ? '800' : '400'}; color:${color};">${txt}${r.dayHits[di] ? ' ✓' : ''}</td>`;
+                        return `<td style="padding:6px; text-align:center; font-family:monospace; font-size:10px; font-weight:${r.dayHits[di] ? '800' : '400'}; color:${color};">${txt}${r.dayHits[di] ? ' ✓' : ''}${net !== 0 || cellBdW.has(`${r.key}|${weekDates[di]}`) ? `<br>${cellBreakdownHtml(cellBdW.get(`${r.key}|${weekDates[di]}`) || emptyCellBreakdown(), !r.isOffice, fmt)}` : ''}</td>`;
                       }).join('');
                       const weekColor = !hasQuota ? '#64748b' : r.weekHit ? '#10b981' : '#ef4444';
                       return `<tr ${row}>
@@ -4592,7 +4657,7 @@ export async function GET(request: Request) {
                   </tbody>
                 </table>
               </div>
-              <p style="margin:-2px 2px 28px 2px; color:#64748b; font-size:10px; line-height:1.5;">Quota basis = <strong>COLLECTIONS</strong>, generic net only: each payment counts only for its generic − discount share of the linked SO (branded never counts, the whole discount is treated as generic discount; payments with no linked SO don't count). <strong>CASH, ONLINE and DATED cheques count</strong> — a cheque counts when its cheque date is on/before the day it was collected; post-dated cheques (PDC) don't count and are listed in amber as "not counted". Collections are dated by report date. Office accounts are excluded. Sales are not used for incentives. Agent daily quota = agent_weekly_quota ÷ 6 working days (Mon–Sat). <strong>Breakdown</strong> = each row's generic-net collections by method (✓ counted, ✗ not counted); the ✓ lines add up to its Counted figure — agents count cash, online and dated cheques, the OFFICE row cash and online only. <strong>OFFICE</strong> row = everyone's generic-net <strong>cash + online</strong> collections combined vs the branch's daily generic quota (weekly = daily × 6) — cheques don't count for the office, only for agents — same ₱200/day and ₱500/week. Sunday has no daily quota, but Sunday collections still count toward the week. Payout: +₱${OFFICE_DAILY_INCENTIVE} for each Mon–Sat day hit (green ✓), +₱${OFFICE_WEEKLY_INCENTIVE} if the week's generic-net collections meet the weekly quota. They stack, and the ₱1,000 monthly bonus is checked in the Monthly Report. "—" = no quota set for that agent.</p>
+              <p style="margin:-2px 2px 28px 2px; color:#64748b; font-size:10px; line-height:1.5;">Quota basis = <strong>COLLECTIONS</strong>, generic net only: each payment counts only for its generic − discount share of the linked SO (branded never counts, the whole discount is treated as generic discount; payments with no linked SO don't count). <strong>CASH, ONLINE and DATED cheques count</strong> — a cheque counts when its cheque date is on/before the day it was collected; post-dated cheques (PDC) don't count and are listed in amber as "not counted". Collections are dated by report date. Office accounts are excluded. Sales are not used for incentives. Agent daily quota = agent_weekly_quota ÷ 6 working days (Mon–Sat). <strong>Breakdown</strong> = each row's generic-net collections by method (✓ counted, ✗ not counted); the ✓ lines add up to its Counted figure — agents count cash, online and dated cheques, the OFFICE row cash and online only. Each day/week cell also shows its own breakdown, including the <strong>branded</strong> part of those payments, which never counts. <strong>OFFICE</strong> row = everyone's generic-net <strong>cash + online</strong> collections combined vs the branch's daily generic quota (weekly = daily × 6) — cheques don't count for the office, only for agents — same ₱200/day and ₱500/week. Sunday has no daily quota, but Sunday collections still count toward the week. Payout: +₱${OFFICE_DAILY_INCENTIVE} for each Mon–Sat day hit (green ✓), +₱${OFFICE_WEEKLY_INCENTIVE} if the week's generic-net collections meet the weekly quota. They stack, and the ₱1,000 monthly bonus is checked in the Monthly Report. "—" = no quota set for that agent.</p>
               ` : ''}
 
               <!-- AGENT COLLECTIONS -->
@@ -5474,6 +5539,21 @@ export async function GET(request: Request) {
               addToBreakdown(officeBreakdown, p);
             });
           breakdownByKey.set('OFFICE_ROW', officeBreakdown);
+
+          // Per-cell breakdown for each week cell = this month's slice of that week (non-PDC payments;
+          // OFFICE_ROW = everyone combined), matching the cell's figure
+          const cellBdM = new Map<string, CellBreakdown>();
+          (paymentsDataWide || [])
+            .filter((p: any) => !isOfficePayment(p) && !isPdc(p) && p.report_date >= monthStart && p.report_date <= monthEnd)
+            .forEach((p: any) => {
+              const wi = weekWindows.findIndex((w) => p.report_date >= w.start && p.report_date <= w.end);
+              if (wi < 0) return;
+              const k = ((p.orders as any)?.agent || 'MAIN OFFICE').trim().toUpperCase();
+              for (const ck of [`${k}|${wi}`, `OFFICE_ROW|${wi}`]) {
+                if (!cellBdM.has(ck)) cellBdM.set(ck, emptyCellBreakdown());
+                addToCellBreakdown(cellBdM.get(ck)!, p);
+              }
+            });
           // marks=false (TOTAL row): amounts only, since cheques count for some rows and not others
           const breakdownCellHtml = (key: string, chequeCounts: boolean, marks = true) => {
             const bd = breakdownByKey.get(key) || emptyBreakdown();
@@ -5937,7 +6017,7 @@ export async function GET(request: Request) {
                           : `<br><span style="font-size:8px;color:${color};">${w.daysHit} day${w.daysHit === 1 ? '' : 's'} hit${w.weekHit ? ' • wk ✓' : ''}</span>`;
                         const days = weekWindows[wi].days;
                         const wkTotal = days < 7 ? `<br><span style="font-size:8px;color:#64748b;">wk total ${fmt(w.weekNet)}</span>` : '';
-                        return `<td style="padding:6px; text-align:center; font-family:monospace; font-size:10px; font-weight:${w.weekHit && w.paidThisMonth ? '800' : '400'}; color:${color};" title="Full week ${weekWindows[wi].realStart} to ${weekWindows[wi].realEnd}">${fmt(w.monthSliceNet)}${days < 7 ? ` <span style="font-size:8px;">(${days}/7)</span>` : ''}${wkTotal}${tag}</td>`;
+                        return `<td style="padding:6px; text-align:center; font-family:monospace; font-size:10px; font-weight:${w.weekHit && w.paidThisMonth ? '800' : '400'}; color:${color};" title="Full week ${weekWindows[wi].realStart} to ${weekWindows[wi].realEnd}">${fmt(w.monthSliceNet)}${days < 7 ? ` <span style="font-size:8px;">(${days}/7)</span>` : ''}${wkTotal}${tag}${cellBdM.has(`${r.key}|${wi}`) ? `<br>${cellBreakdownHtml(cellBdM.get(`${r.key}|${wi}`)!, !r.isOffice, fmt)}` : ''}</td>`;
                       }).join('');
                       const monthColor = !hasQuota ? '#64748b' : r.monthHit ? '#10b981' : '#ef4444';
                       return `<tr ${row}>
@@ -5964,7 +6044,7 @@ export async function GET(request: Request) {
                   </tbody>
                 </table>
               </div>
-              <p style="margin:-2px 2px 28px 2px; color:#64748b; font-size:10px; line-height:1.5;">Quota basis = <strong>COLLECTIONS</strong>, generic net only: each payment counts only for its generic − discount share of the linked SO (branded never counts, the whole discount is treated as generic discount; payments with no linked SO don't count). <strong>CASH, ONLINE and DATED cheques count</strong> — a cheque counts when its cheque date is on/before the day it was collected; post-dated cheques (PDC) don't count and are listed in amber as "not counted". Collections are dated by report date, office accounts excluded. Sales are not used for incentives. Agent daily quota = agent_weekly_quota ÷ 6 (Mon–Sat). <strong>Breakdown</strong> = each row's generic-net collections for the month by method (✓ counted, ✗ not counted); the ✓ lines add up to its Counted figure — agents count cash, online and dated cheques, the OFFICE row cash and online only. Monthly quota = daily quota × ${workingDaysInMonth} working days. <strong>OFFICE</strong> row = everyone's generic-net <strong>cash + online</strong> collections combined vs the branch's daily generic quota (weekly = daily × 6, monthly = daily × ${workingDaysInMonth}) — cheques don't count for the office, only for agents — same ₱200 / ₱500 / ₱1,000. Payout: +₱${OFFICE_DAILY_INCENTIVE} per Mon–Sat day hit, +₱${OFFICE_WEEKLY_INCENTIVE} per week hit, +₱${OFFICE_MONTHLY_INCENTIVE} if the month is hit. They all stack. <strong>Daily ₱ and Weekly ₱ were already listed in this month's Saturday Weekly Reports</strong> (weeks whose Saturday falls in ${monthLabel}, each judged on its full Sun–Sat week); only <strong>Monthly ₱</strong> is new here. A week ending next month shows "paid next month" and is counted there. Each week cell shows this month's slice of generic-net collections, with "(x/7)" and the full-week total for a split week.</p>
+              <p style="margin:-2px 2px 28px 2px; color:#64748b; font-size:10px; line-height:1.5;">Quota basis = <strong>COLLECTIONS</strong>, generic net only: each payment counts only for its generic − discount share of the linked SO (branded never counts, the whole discount is treated as generic discount; payments with no linked SO don't count). <strong>CASH, ONLINE and DATED cheques count</strong> — a cheque counts when its cheque date is on/before the day it was collected; post-dated cheques (PDC) don't count and are listed in amber as "not counted". Collections are dated by report date, office accounts excluded. Sales are not used for incentives. Agent daily quota = agent_weekly_quota ÷ 6 (Mon–Sat). <strong>Breakdown</strong> = each row's generic-net collections for the month by method (✓ counted, ✗ not counted); the ✓ lines add up to its Counted figure — agents count cash, online and dated cheques, the OFFICE row cash and online only. Each day/week cell also shows its own breakdown, including the <strong>branded</strong> part of those payments, which never counts. Monthly quota = daily quota × ${workingDaysInMonth} working days. <strong>OFFICE</strong> row = everyone's generic-net <strong>cash + online</strong> collections combined vs the branch's daily generic quota (weekly = daily × 6, monthly = daily × ${workingDaysInMonth}) — cheques don't count for the office, only for agents — same ₱200 / ₱500 / ₱1,000. Payout: +₱${OFFICE_DAILY_INCENTIVE} per Mon–Sat day hit, +₱${OFFICE_WEEKLY_INCENTIVE} per week hit, +₱${OFFICE_MONTHLY_INCENTIVE} if the month is hit. They all stack. <strong>Daily ₱ and Weekly ₱ were already listed in this month's Saturday Weekly Reports</strong> (weeks whose Saturday falls in ${monthLabel}, each judged on its full Sun–Sat week); only <strong>Monthly ₱</strong> is new here. A week ending next month shows "paid next month" and is counted there. Each week cell shows this month's slice of generic-net collections, with "(x/7)" and the full-week total for a split week.</p>
               ` : ''}
 
               <!-- AGENT COLLECTIONS -->
@@ -6479,6 +6559,7 @@ export async function GET(request: Request) {
 
         type AgentYear = {
           name: string; collGenNet: number; collected: number; pdc: number;
+          bd: CellBreakdown; // collected (non-PDC) split by method + branded, for the Collected cell
           sales: number; salesGenNet: number; soCount: number;
           firstDate: string | null; // first SO or payment this year — the agent's quota starts counting here
           dailyColl: Map<string, number>; // report_date → counted generic-net collections that day (for Days Hit)
@@ -6487,7 +6568,7 @@ export async function GET(request: Request) {
         const agentMapY = new Map<string, AgentYear>();
         const getAgentY = (key: string, display: string) => {
           if (!agentMapY.has(key))
-            agentMapY.set(key, { name: display, collGenNet: 0, collected: 0, pdc: 0, sales: 0, salesGenNet: 0, soCount: 0, firstDate: null, dailyColl: new Map(), clients: new Map() });
+            agentMapY.set(key, { name: display, collGenNet: 0, collected: 0, pdc: 0, bd: emptyCellBreakdown(), sales: 0, salesGenNet: 0, soCount: 0, firstDate: null, dailyColl: new Map(), clients: new Map() });
           return agentMapY.get(key)!;
         };
         const markActiveY = (a: AgentYear, day: string | null | undefined) => {
@@ -6529,6 +6610,7 @@ export async function GET(request: Request) {
               return;
             }
             a.collected += amt;
+            addToCellBreakdown(a.bd, p);
             const method = (p.payment_method || 'CASH').toUpperCase();
             if (method === 'CASH' || method === 'ONLINE' || method === 'CHEQUE') {
               const share = genNetShareY(p);
@@ -6937,7 +7019,7 @@ export async function GET(request: Request) {
                       <td style="padding:9px 12px;text-align:center;font-size:14px;">${rank}</td>
                       <td style="padding:9px 12px;font-weight:700;color:#111827;">${a.name}${isHouseKey(key) ? '<br><span style="font-weight:400;font-size:10px;color:#94a3b8;">no agent on SO — not ranked</span>' : ''}</td>
                       ${daysHitCell(agentQuotaY.get(key)?.daysHit || 0, agentQuotaY.get(key)?.days || 0)}
-                      <td style="padding:9px 12px;text-align:right;font-family:monospace;font-weight:900;color:#0f766e;background:#f0fdfa;">${fmt(a.collGenNet)}</td>
+                      <td style="padding:9px 12px;text-align:right;font-family:monospace;font-weight:900;color:#0f766e;background:#f0fdfa;">${fmt(a.collGenNet)}<br>${cellBreakdownHtml(a.bd, true, fmt, false)}</td>
                       <td style="padding:9px 12px;text-align:right;font-family:monospace;color:#334155;">${fmt(a.collected)}</td>
                       <td style="padding:9px 12px;text-align:right;font-family:monospace;color:#d97706;">${a.pdc > 0 ? fmt(a.pdc) : '—'}</td>
                       <td style="padding:9px 12px;text-align:right;font-family:monospace;font-weight:700;color:#7c3aed;">${fmt(a.sales)}</td>
@@ -6964,7 +7046,7 @@ export async function GET(request: Request) {
                   </tbody>
                 </table>
               </div>
-              <p style="margin:8px 2px 24px 2px;color:#94a3b8;font-size:10px;line-height:1.5;"><strong>Ranking</strong> (the trophy goes to #1): agents with ${RANK_MIN_QUOTA_DAYS}+ quota days are ranked first, by highest hit rate (days hit ÷ quota days); agents under ${RANK_MIN_QUOTA_DAYS} days follow, by most days hit; agents with no quota are last, by collections. <strong>Collected (generic net)</strong> — same rules as the Agent Quota Checker: only the generic − discount share of each payment counts (branded never counts; payments with no linked SO don't count). Cash, online and dated cheques count; post-dated cheques don't and are shown separately. Total Collected = everything collected this year except PDCs. Sales = this year's SOs. Office accounts excluded throughout. <strong>Yearly Quota</strong> = the agent's daily quota (weekly quota ÷ 6) × the Mon–Sat days from their first SO or payment this year to ${yearEnd} — the POS started this year, so nobody is measured against days before they were on it. The quota is a <strong>collection</strong> quota (generic net). Under the amount: <strong>Collected %</strong> = Collected (generic net) vs the quota — the real quota measure; <strong>Sales %</strong> = generic − discount of their SOs vs the same quota, for reference. <strong>Days Hit Quota</strong> = Mon–Sat days their counted generic-net collections that day reached the daily quota — the same check as the daily ₱200 incentive (Sunday collections count toward the year but have no daily quota). Totals cover agents with a quota only.</p>
+              <p style="margin:8px 2px 24px 2px;color:#94a3b8;font-size:10px;line-height:1.5;"><strong>Ranking</strong> (the trophy goes to #1): agents with ${RANK_MIN_QUOTA_DAYS}+ quota days are ranked first, by highest hit rate (days hit ÷ quota days); agents under ${RANK_MIN_QUOTA_DAYS} days follow, by most days hit; agents with no quota are last, by collections. <strong>Collected (generic net)</strong> — same rules as the Agent Quota Checker: only the generic − discount share of each payment counts (branded never counts; payments with no linked SO don't count). Cash, online and dated cheques count; post-dated cheques don't and are shown separately. Under each Collected amount: its generic net by method (✓) plus the branded part of those payments (✗ never counts). Total Collected = everything collected this year except PDCs. Sales = this year's SOs. Office accounts excluded throughout. <strong>Yearly Quota</strong> = the agent's daily quota (weekly quota ÷ 6) × the Mon–Sat days from their first SO or payment this year to ${yearEnd} — the POS started this year, so nobody is measured against days before they were on it. The quota is a <strong>collection</strong> quota (generic net). Under the amount: <strong>Collected %</strong> = Collected (generic net) vs the quota — the real quota measure; <strong>Sales %</strong> = generic − discount of their SOs vs the same quota, for reference. <strong>Days Hit Quota</strong> = Mon–Sat days their counted generic-net collections that day reached the daily quota — the same check as the daily ₱200 incentive (Sunday collections count toward the year but have no daily quota). Totals cover agents with a quota only.</p>
               ` : ''}
 
               ${sectionTitle('Top 10 Clients per Agent — by Sales', '#f59e0b')}
