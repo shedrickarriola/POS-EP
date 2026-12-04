@@ -278,7 +278,7 @@ export default function StaffDashboard() {
   const [receivablesSort, setReceivablesSort] = useState<{
     key: string;
     dir: 'asc' | 'desc';
-  }>({ key: 'method', dir: 'asc' });
+  }>({ key: 'client', dir: 'asc' });
 
   // === NEW: Collection Payment Modal ===
   const [showCollectionModal, setShowCollectionModal] = useState(false);
@@ -5444,6 +5444,46 @@ export default function StaffDashboard() {
                     );
                   }
                 );
+                // ---- Group by client name. Group order follows the current
+                // sort (first appearance); sorting by Amount orders groups by
+                // client subtotal instead. ----
+                const groupMap = new Map<
+                  string,
+                  {
+                    key: string;
+                    name: string;
+                    rows: any[];
+                    total: number;
+                    byMethod: Record<string, number>;
+                  }
+                >();
+                sortedReceivables.forEach((p: any) => {
+                  const name =
+                    p.orders?.client_name || p.customer_name || 'LEGACY PAYMENT';
+                  const key = String(name).trim().toUpperCase();
+                  if (!groupMap.has(key))
+                    groupMap.set(key, {
+                      key,
+                      name,
+                      rows: [],
+                      total: 0,
+                      byMethod: {},
+                    });
+                  const g = groupMap.get(key)!;
+                  const amt = Number(p.amount || 0);
+                  g.rows.push(p);
+                  g.total += amt;
+                  g.byMethod[p.payment_method] =
+                    (g.byMethod[p.payment_method] || 0) + amt;
+                });
+                const receivableGroups = Array.from(groupMap.values());
+                if (receivablesSort.key === 'amount') {
+                  receivableGroups.sort((a, b) =>
+                    receivablesSort.dir === 'asc'
+                      ? a.total - b.total
+                      : b.total - a.total
+                  );
+                }
                 const sortHeaders: Array<{
                   key: string;
                   label: string;
@@ -5622,7 +5662,28 @@ export default function StaffDashboard() {
                               </td>
                             </tr>
                           ) : (
-                            sortedReceivables.map((p: any) => (
+                            receivableGroups.flatMap((g) => [
+                              <tr key={`grp-${g.key}`} className="bg-slate-950">
+                                <td colSpan={8} className="px-3 py-1.5">
+                                  <span className="font-black text-white uppercase">
+                                    {g.name}
+                                  </span>
+                                  <span className="ml-2 text-[10px] font-bold text-slate-400">
+                                    {g.rows.length} payment
+                                    {g.rows.length !== 1 ? 's' : ''}
+                                    {['CASH', 'ONLINE', 'CHEQUE']
+                                      .filter((m) => g.byMethod[m])
+                                      .map(
+                                        (m) => ` · ${m} ${peso(g.byMethod[m])}`
+                                      )
+                                      .join('')}
+                                  </span>
+                                </td>
+                                <td className="px-3 py-1.5 text-right font-mono font-black text-emerald-400 whitespace-nowrap">
+                                  {peso(g.total)}
+                                </td>
+                              </tr>,
+                            ...g.rows.map((p: any) => (
                               <tr key={p.id} className="hover:bg-slate-900">
                                 <td
                                   className={`px-3 py-1.5 font-black ${
@@ -5716,7 +5777,8 @@ export default function StaffDashboard() {
                                   {peso(Number(p.amount || 0))}
                                 </td>
                               </tr>
-                            ))
+                            )),
+                            ])
                           )}
                         </tbody>
                       </table>
