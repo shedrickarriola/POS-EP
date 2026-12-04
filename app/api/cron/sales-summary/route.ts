@@ -3419,6 +3419,7 @@ export async function GET(request: Request) {
               const dailyPay = daysHit * OFFICE_DAILY_INCENTIVE;
               const weeklyPay = weekHit ? OFFICE_WEEKLY_INCENTIVE : 0;
               return {
+                key,
                 agent: v.displayName,
                 isOffice: false,
                 days: v.days,
@@ -3458,6 +3459,7 @@ export async function GET(request: Request) {
           const officeWeekNet = officeDays.reduce((s, n) => s + n, 0);
           const officeWeekHit = officeWeeklyQuota > 0 && officeWeekNet >= officeWeeklyQuota;
           const officeQuotaRow = {
+            key: 'OFFICE_ROW',
             agent: '🏢 OFFICE',
             isOffice: true,
             days: officeDays,
@@ -3475,6 +3477,46 @@ export async function GET(request: Request) {
           };
           // Everything that gets paid: each agent + the office
           const quotaPayRows = [...quotaCheckRows, officeQuotaRow];
+
+          // ── Quota breakdown by payment method (generic net) — the "Breakdown" column in the checker ──
+          // Splits each row's generic-net collections into Cash / Online / Cheque (dated) / PDC so it's clear
+          // what was counted: ✓ = counted toward that row's quota, ✗ = not counted.
+          //   Agents (incl. MAIN OFFICE): cash ✓ online ✓ dated cheque ✓ PDC ✗
+          //   🏢 OFFICE row:              cash ✓ online ✓ cheque ✗       PDC ✗
+          // Cash + Online (+ Cheque for agents) = the row's Counted figure.
+          type MethodBreakdown = { cash: number; online: number; cheque: number; pdc: number; other: number };
+          const emptyBreakdown = (): MethodBreakdown => ({ cash: 0, online: 0, cheque: 0, pdc: 0, other: 0 });
+          const addToBreakdown = (bd: MethodBreakdown, p: any) => {
+            const g = rawGenNet(p);
+            const method = (p.payment_method || 'CASH').toUpperCase();
+            if (isPdc(p)) bd.pdc += g;
+            else if (method === 'CASH') bd.cash += g;
+            else if (method === 'ONLINE') bd.online += g;
+            else if (method === 'CHEQUE') bd.cheque += g;
+            else bd.other += g; // any other method: never counted
+          };
+          const breakdownByKey = new Map<string, MethodBreakdown>();
+          const officeBreakdown = emptyBreakdown();
+          (paymentsData || [])
+            .filter((p: any) => !isOfficePayment(p) && weekDates.includes(p.report_date))
+            .forEach((p: any) => {
+              const k = ((p.orders as any)?.agent || 'MAIN OFFICE').trim().toUpperCase();
+              if (!breakdownByKey.has(k)) breakdownByKey.set(k, emptyBreakdown());
+              addToBreakdown(breakdownByKey.get(k)!, p);
+              addToBreakdown(officeBreakdown, p);
+            });
+          breakdownByKey.set('OFFICE_ROW', officeBreakdown);
+          // marks=false (TOTAL row): amounts only, since cheques count for some rows and not others
+          const breakdownCellHtml = (key: string, chequeCounts: boolean, marks = true) => {
+            const bd = breakdownByKey.get(key) || emptyBreakdown();
+            const line = (label: string, amt: number, counted: boolean) => {
+              const amtColor = amt === 0 ? '#475569' : !marks || counted ? '#e2e8f0' : '#64748b';
+              const strike = marks && !counted && amt !== 0 ? 'text-decoration:line-through;' : '';
+              const mark = !marks ? '' : counted ? ' <span style="color:#10b981;">✓</span>' : ' <span style="color:#ef4444;">✗</span>';
+              return `<div style="white-space:nowrap;"><span style="color:#64748b;">${label}</span> <span style="color:${amtColor};${strike}">${amt !== 0 ? fmt(amt) : '—'}</span>${mark}</div>`;
+            };
+            return `<td style="padding:6px 10px; text-align:right; font-family:monospace; font-size:10px; line-height:1.55; border-left:1px solid #1e293b;">${line('Cash', bd.cash, true)}${line('Online', bd.online, true)}${line('Cheque', bd.cheque, chequeCounts)}${line('PDC', bd.pdc, false)}${bd.other !== 0 ? line('Other', bd.other, false) : ''}</td>`;
+          };
 
           // ── Agent collections ──
           // Generic / Branded / Discount split of a collection is allocated pro-rata from the
@@ -4026,6 +4068,7 @@ export async function GET(request: Request) {
                       <th style="padding:10px 8px; text-align:center; background:#1e293b; color:#94a3b8; font-size:11px; text-transform:uppercase; letter-spacing:1px;">Days Hit</th>
                       <th ${thR}>Daily ₱</th>
                       <th style="padding:10px 8px; text-align:center; background:#1e293b; color:#94a3b8; font-size:11px; text-transform:uppercase; letter-spacing:1px;">Week (Counted / Quota)</th>
+                      <th style="padding:10px 8px; text-align:right; background:#1e293b; color:#94a3b8; font-size:11px; text-transform:uppercase; letter-spacing:1px;">Breakdown<br><span style="font-weight:400; text-transform:none; letter-spacing:0; font-size:8px; color:#64748b;">generic net · ✓ counted ✗ not</span></th>
                       <th ${thR}>Weekly ₱</th>
                       <th style="padding:10px 12px; text-align:right; background:#713f12; color:#fde047; font-size:11px; text-transform:uppercase; letter-spacing:1px; border-left:2px solid #facc15;">💵 Total Payout</th>
                     </tr>
@@ -4047,6 +4090,7 @@ export async function GET(request: Request) {
                         <td style="padding:8px; text-align:center; font-family:monospace; font-weight:700; color:${r.daysHit > 0 ? '#10b981' : '#64748b'};">${hasQuota ? r.daysHit + ' / 6' : '—'}</td>
                         <td ${tdR} style="padding:8px 12px; text-align:right; font-family:monospace; color:#6ee7b7;">${r.dailyPay > 0 ? fmt(r.dailyPay) : '—'}</td>
                         <td style="padding:8px; text-align:center; font-family:monospace; font-size:11px; font-weight:700; color:${weekColor};">${fmt(r.weekNet)}${r.weekHit ? ' ✓' : ''}<br><span style="font-size:9px; font-weight:400; color:#64748b;">quota ${hasQuota ? fmt(r.weeklyQuota) : '—'}</span>${r.excludedPdcFull > 0 ? `<br><span style="font-size:9px; font-weight:400; color:#f59e0b;">PDC not included: ${fmt(r.excludedPdcFull)}</span>` : ''}</td>
+                        ${breakdownCellHtml(r.key, !r.isOffice)}
                         <td ${tdR} style="padding:8px 12px; text-align:right; font-family:monospace; color:#6ee7b7;">${r.weeklyPay > 0 ? fmt(r.weeklyPay) : '—'}</td>
                         <td style="padding:8px 12px; text-align:right; font-family:monospace; color:#fde047; font-weight:900; font-size:14px; background:#422006; border-left:2px solid #facc15;">${fmt(r.totalPay)}</td>
                       </tr>`;
@@ -4057,13 +4101,14 @@ export async function GET(request: Request) {
                       <td style="padding:10px 8px; text-align:center; font-family:monospace; color:#10b981; font-weight:900;">${quotaPayRows.reduce((s, r) => s + r.daysHit, 0)}</td>
                       <td ${tdR} style="padding:10px 12px; text-align:right; font-family:monospace; color:#6ee7b7; font-weight:900;">${fmt(quotaPayRows.reduce((s, r) => s + r.dailyPay, 0))}</td>
                       <td style="padding:10px 8px; text-align:center; font-family:monospace; color:#e2e8f0; font-weight:900;">${fmt(quotaCheckRows.reduce((s, r) => s + r.weekNet, 0))}</td>
+                      ${breakdownCellHtml('OFFICE_ROW', true, false)}
                       <td ${tdR} style="padding:10px 12px; text-align:right; font-family:monospace; color:#6ee7b7; font-weight:900;">${fmt(quotaPayRows.reduce((s, r) => s + r.weeklyPay, 0))}</td>
                       <td style="padding:10px 12px; text-align:right; font-family:monospace; color:#422006; font-weight:900; font-size:15px; background:#facc15;">${fmt(quotaPayRows.reduce((s, r) => s + r.totalPay, 0))}</td>
                     </tr>
                   </tbody>
                 </table>
               </div>
-              <p style="margin:-2px 2px 28px 2px; color:#64748b; font-size:10px; line-height:1.5;">Quota basis = <strong>COLLECTIONS</strong>, generic net only: each payment counts only for its generic − discount share of the linked SO (branded never counts, the whole discount is treated as generic discount; payments with no linked SO don't count). <strong>CASH, ONLINE and DATED cheques count</strong> — a cheque counts when its cheque date is on/before the day it was collected; post-dated cheques (PDC) don't count and are listed in amber as "not counted". Collections are dated by report date. Office accounts are excluded. Sales are not used for incentives. Agent daily quota = agent_weekly_quota ÷ 6 working days (Mon–Sat). <strong>OFFICE</strong> row = everyone's generic-net <strong>cash + online</strong> collections combined vs the branch's daily generic quota (weekly = daily × 6) — cheques don't count for the office, only for agents — same ₱200/day and ₱500/week. Sunday has no daily quota, but Sunday collections still count toward the week. Payout: +₱${OFFICE_DAILY_INCENTIVE} for each Mon–Sat day hit (green ✓), +₱${OFFICE_WEEKLY_INCENTIVE} if the week's generic-net collections meet the weekly quota. They stack, and the ₱1,000 monthly bonus is checked in the Monthly Report. "—" = no quota set for that agent.</p>
+              <p style="margin:-2px 2px 28px 2px; color:#64748b; font-size:10px; line-height:1.5;">Quota basis = <strong>COLLECTIONS</strong>, generic net only: each payment counts only for its generic − discount share of the linked SO (branded never counts, the whole discount is treated as generic discount; payments with no linked SO don't count). <strong>CASH, ONLINE and DATED cheques count</strong> — a cheque counts when its cheque date is on/before the day it was collected; post-dated cheques (PDC) don't count and are listed in amber as "not counted". Collections are dated by report date. Office accounts are excluded. Sales are not used for incentives. Agent daily quota = agent_weekly_quota ÷ 6 working days (Mon–Sat). <strong>Breakdown</strong> = each row's generic-net collections by method (✓ counted, ✗ not counted); the ✓ lines add up to its Counted figure — agents count cash, online and dated cheques, the OFFICE row cash and online only. <strong>OFFICE</strong> row = everyone's generic-net <strong>cash + online</strong> collections combined vs the branch's daily generic quota (weekly = daily × 6) — cheques don't count for the office, only for agents — same ₱200/day and ₱500/week. Sunday has no daily quota, but Sunday collections still count toward the week. Payout: +₱${OFFICE_DAILY_INCENTIVE} for each Mon–Sat day hit (green ✓), +₱${OFFICE_WEEKLY_INCENTIVE} if the week's generic-net collections meet the weekly quota. They stack, and the ₱1,000 monthly bonus is checked in the Monthly Report. "—" = no quota set for that agent.</p>
               ` : ''}
 
               <!-- AGENT COLLECTIONS -->
@@ -4078,7 +4123,7 @@ export async function GET(request: Request) {
                       <th style="padding:9px 7px; text-align:right; background:#1e293b; color:#94a3b8; font-size:10px; text-transform:uppercase; letter-spacing:0.5px;">Discount</th>
                       <th style="padding:9px 7px; text-align:right; background:#134e4a; color:#5eead4; font-size:11px; text-transform:uppercase; letter-spacing:1px;">Generic Net<br><span style="font-size:8px; letter-spacing:0; text-transform:none; color:#99f6e4;">quota basis · cash, online, dated chq</span></th>
                       <th style="padding:9px 7px; text-align:right; background:#1e293b; color:#94a3b8; font-size:10px; text-transform:uppercase; letter-spacing:0.5px;">Cash</th>
-                      <th style="padding:9px 7px; text-align:right; background:#1e293b; color:#94a3b8; font-size:10px; text-transform:uppercase; letter-spacing:0.5px;">Cheque</th>
+                      <th style="padding:9px 7px; text-align:right; background:#1e293b; color:#94a3b8; font-size:10px; text-transform:uppercase; letter-spacing:0.5px;">Cheque<br><span style="font-size:8px; letter-spacing:0; text-transform:none; color:#64748b;">dated</span></th>
                       <th style="padding:9px 7px; text-align:right; background:#1e293b; color:#94a3b8; font-size:10px; text-transform:uppercase; letter-spacing:0.5px;">Online</th>
                       <th style="padding:9px 7px; text-align:right; background:#1e293b; color:#94a3b8; font-size:10px; text-transform:uppercase; letter-spacing:0.5px;">Total</th>
                       <th style="padding:9px 7px; text-align:right; background:#422006; color:#fbbf24; font-size:11px; text-transform:uppercase; letter-spacing:1px;">PDC<br><span style="font-size:8px; letter-spacing:0; text-transform:none; color:#fcd34d;">not included</span></th>
@@ -4166,6 +4211,16 @@ export async function GET(request: Request) {
                         tc + tch + to
                       )}</td>
                         <td style="padding:9px 7px; text-align:right; font-family:monospace; color:#fbbf24; background:#1c1203; font-weight:900;">${fmt(agentCollRows.reduce((s, r) => s + r.pdc, 0))}</td>
+                      </tr>
+                      <tr style="background:#082f49; border-top:1px solid #0ea5e9;">
+                        <td style="text-align:left; padding:9px 7px; font-weight:900; color:#7dd3fc; font-size:11px; text-transform:uppercase; letter-spacing:1px;">🏢 OFFICE<br><span style="font-weight:400; font-size:9px; text-transform:none; letter-spacing:0; color:#94a3b8;">quota basis · cash + online only</span></td>
+                        <td colspan="3" style="padding:9px 7px; text-align:right; font-size:10px; color:#64748b;">cheques don't count for the office</td>
+                        <td style="padding:9px 7px; text-align:right; font-family:monospace; color:#7dd3fc; font-weight:900; background:#042f2e;">${fmt(officeBreakdown.cash + officeBreakdown.online)}</td>
+                        <td style="padding:9px 7px; text-align:right; font-family:monospace; color:#6ee7b7; font-weight:900;">${fmt(tc)}</td>
+                        <td style="padding:9px 7px; text-align:right; font-family:monospace; color:#64748b; text-decoration:line-through;">${fmt(tch)}</td>
+                        <td style="padding:9px 7px; text-align:right; font-family:monospace; color:#7dd3fc; font-weight:900;">${fmt(to)}</td>
+                        <td style="padding:9px 7px; text-align:right; font-family:monospace; color:#c4b5fd; font-weight:900;">${fmt(tc + to)}</td>
+                        <td style="padding:9px 7px; text-align:right; font-family:monospace; color:#64748b; text-decoration:line-through;">${fmt(agentCollRows.reduce((s, r) => s + r.pdc, 0))}</td>
                       </tr>`;
                     })()}
                   </tbody>
@@ -4173,7 +4228,7 @@ export async function GET(request: Request) {
               </div>
               ${(() => {
                 const ua = agentCollRows.reduce((s, r) => s + r.unallocated, 0);
-                return `<p style="margin:-20px 2px 28px 2px; color:#64748b; font-size:10px; line-height:1.5;">Generic / Branded / Discount on collections are split pro-rata from each payment's linked SO. <strong>Generic Net (generic − discount) is what the Agent Quota Checker uses</strong>, counting CASH, ONLINE and DATED cheques (cheque date on/before the collection date). Post-dated cheques are NOT included in Cheque, Total or the quota — their full amount is shown on its own in the amber PDC column so you can see what's pending. Branded never raises the quota.${ua > 0 ? ` ${fmt(ua)} came from payments with no linked SO (legacy / standalone), so it's in the Total but not in the split, and doesn't count toward the quota.` : ''}</p>`;
+                return `<p style="margin:-20px 2px 28px 2px; color:#64748b; font-size:10px; line-height:1.5;">Generic / Branded / Discount on collections are split pro-rata from each payment's linked SO. <strong>Generic Net (generic − discount) is what the Agent Quota Checker uses</strong>, counting CASH, ONLINE and DATED cheques (cheque date on/before the collection date). Post-dated cheques are NOT included in Cheque, Total or the quota — their full amount is shown on its own in the amber PDC column so you can see what's pending. Branded never raises the quota. The <strong>🏢 OFFICE</strong> row under TOTAL is the branch quota's basis: cash + online only (generic net) — cheques and PDCs are crossed out because they don't count for the office; it matches the OFFICE row's Counted figure in the Agent Quota Checker.${ua > 0 ? ` ${fmt(ua)} came from payments with no linked SO (legacy / standalone), so it's in the Total but not in the split, and doesn't count toward the quota.` : ''}</p>`;
               })()}
 
               ${
@@ -4838,7 +4893,7 @@ export async function GET(request: Request) {
               const weeklyPay = weeksHit * OFFICE_WEEKLY_INCENTIVE;
               const monthlyPay = monthHit ? OFFICE_MONTHLY_INCENTIVE : 0;
               return {
-                agent: v.displayName, isOffice: false, dailyQuota, weeklyQuota, weeks, daysHit, weeksHit,
+                key, agent: v.displayName, isOffice: false, dailyQuota, weeklyQuota, weeks, daysHit, weeksHit,
                 monthNet, monthlyQuota, monthHit, dailyPay, weeklyPay, monthlyPay,
                 totalPay: dailyPay + weeklyPay + monthlyPay,
                 excludedPdc: v.pdc,
@@ -4884,6 +4939,7 @@ export async function GET(request: Request) {
           const oMonthlyQuota = oDailyQuota * workingDaysInMonth;
           const oMonthHit = oMonthlyQuota > 0 && oMonthNet >= oMonthlyQuota;
           const officeMonthlyRow = {
+            key: 'OFFICE_ROW',
             agent: '🏢 OFFICE',
             isOffice: true,
             dailyQuota: oDailyQuota,
@@ -4903,6 +4959,46 @@ export async function GET(request: Request) {
           };
           // Everything that gets paid: each agent + the office
           const monthlyPayRows = [...monthlyQuotaCheckRows, officeMonthlyRow];
+
+          // ── Quota breakdown by payment method (generic net) — the "Breakdown" column in the checker ──
+          // Splits each row's generic-net collections into Cash / Online / Cheque (dated) / PDC so it's clear
+          // what was counted: ✓ = counted toward that row's quota, ✗ = not counted.
+          //   Agents (incl. MAIN OFFICE): cash ✓ online ✓ dated cheque ✓ PDC ✗
+          //   🏢 OFFICE row:              cash ✓ online ✓ cheque ✗       PDC ✗
+          // Cash + Online (+ Cheque for agents) = the row's Counted figure.
+          type MethodBreakdown = { cash: number; online: number; cheque: number; pdc: number; other: number };
+          const emptyBreakdown = (): MethodBreakdown => ({ cash: 0, online: 0, cheque: 0, pdc: 0, other: 0 });
+          const addToBreakdown = (bd: MethodBreakdown, p: any) => {
+            const g = rawGenNet(p);
+            const method = (p.payment_method || 'CASH').toUpperCase();
+            if (isPdc(p)) bd.pdc += g;
+            else if (method === 'CASH') bd.cash += g;
+            else if (method === 'ONLINE') bd.online += g;
+            else if (method === 'CHEQUE') bd.cheque += g;
+            else bd.other += g; // any other method: never counted
+          };
+          const breakdownByKey = new Map<string, MethodBreakdown>();
+          const officeBreakdown = emptyBreakdown();
+          (paymentsDataWide || [])
+            .filter((p: any) => !isOfficePayment(p) && p.report_date >= monthStart && p.report_date <= monthEnd)
+            .forEach((p: any) => {
+              const k = ((p.orders as any)?.agent || 'MAIN OFFICE').trim().toUpperCase();
+              if (!breakdownByKey.has(k)) breakdownByKey.set(k, emptyBreakdown());
+              addToBreakdown(breakdownByKey.get(k)!, p);
+              addToBreakdown(officeBreakdown, p);
+            });
+          breakdownByKey.set('OFFICE_ROW', officeBreakdown);
+          // marks=false (TOTAL row): amounts only, since cheques count for some rows and not others
+          const breakdownCellHtml = (key: string, chequeCounts: boolean, marks = true) => {
+            const bd = breakdownByKey.get(key) || emptyBreakdown();
+            const line = (label: string, amt: number, counted: boolean) => {
+              const amtColor = amt === 0 ? '#475569' : !marks || counted ? '#e2e8f0' : '#64748b';
+              const strike = marks && !counted && amt !== 0 ? 'text-decoration:line-through;' : '';
+              const mark = !marks ? '' : counted ? ' <span style="color:#10b981;">✓</span>' : ' <span style="color:#ef4444;">✗</span>';
+              return `<div style="white-space:nowrap;"><span style="color:#64748b;">${label}</span> <span style="color:${amtColor};${strike}">${amt !== 0 ? fmt(amt) : '—'}</span>${mark}</div>`;
+            };
+            return `<td style="padding:6px 10px; text-align:right; font-family:monospace; font-size:10px; line-height:1.55; border-left:1px solid #1e293b;">${line('Cash', bd.cash, true)}${line('Online', bd.online, true)}${line('Cheque', bd.cheque, chequeCounts)}${line('PDC', bd.pdc, false)}${bd.other !== 0 ? line('Other', bd.other, false) : ''}</td>`;
+          };
 
           // ── Online payments ──
           const onlinePayments = (paymentsData || [])
@@ -5323,6 +5419,7 @@ export async function GET(request: Request) {
                         return `<th style="padding:8px 6px; text-align:center; background:#1e293b; color:#94a3b8; font-size:9px; text-transform:uppercase; letter-spacing:0.5px;">Wk ${wi + 1}<br><span style="font-weight:400; text-transform:none; letter-spacing:0; font-size:8px; color:#64748b;">${fmtWeekRange(w)}</span></th>`;
                       }).join('')}
                       <th style="padding:10px 8px; text-align:center; background:#1e293b; color:#94a3b8; font-size:11px; text-transform:uppercase; letter-spacing:1px;">Month (Counted / Quota)</th>
+                      <th style="padding:10px 8px; text-align:right; background:#1e293b; color:#94a3b8; font-size:11px; text-transform:uppercase; letter-spacing:1px;">Breakdown<br><span style="font-weight:400; text-transform:none; letter-spacing:0; font-size:8px; color:#64748b;">generic net · ✓ counted ✗ not</span></th>
                       <th ${thR}>Daily ₱</th>
                       <th ${thR}>Weekly ₱</th>
                       <th ${thR}>Monthly ₱</th>
@@ -5349,6 +5446,7 @@ export async function GET(request: Request) {
                         <td style="padding:8px 12px; text-align:left; font-weight:700; color:#e2e8f0; white-space:nowrap;">${r.agent}<br><span style="font-weight:400; font-size:10px; color:#94a3b8; font-family:monospace;">${hasQuota ? `Daily ${fmt(r.dailyQuota)}<br>Wk ${fmt(r.weeklyQuota)}<br>Month ${fmt(r.monthlyQuota)}` : 'No quota set'}</span></td>
                         ${weekCells}
                         <td style="padding:8px; text-align:center; font-family:monospace; font-size:11px; font-weight:700; color:${monthColor};">${fmt(r.monthNet)}${r.monthHit ? ' ✓' : ''}<br><span style="font-size:9px; font-weight:400; color:#64748b;">quota ${hasQuota ? fmt(r.monthlyQuota) : '—'}</span>${r.excludedPdcFull > 0 ? `<br><span style="font-size:9px; font-weight:400; color:#f59e0b;">PDC not included: ${fmt(r.excludedPdcFull)}</span>` : ''}</td>
+                        ${breakdownCellHtml(r.key, !r.isOffice)}
                         <td ${tdR} style="padding:8px 12px; text-align:right; font-family:monospace; color:#6ee7b7;">${r.dailyPay > 0 ? fmt(r.dailyPay) : '—'}<br><span style="font-size:9px;color:#64748b;">${hasQuota ? r.daysHit + ' day' + (r.daysHit === 1 ? '' : 's') : ''}</span></td>
                         <td ${tdR} style="padding:8px 12px; text-align:right; font-family:monospace; color:#6ee7b7;">${r.weeklyPay > 0 ? fmt(r.weeklyPay) : '—'}<br><span style="font-size:9px;color:#64748b;">${hasQuota ? r.weeksHit + ' wk' + (r.weeksHit === 1 ? '' : 's') : ''}</span></td>
                         <td ${tdR} style="padding:8px 12px; text-align:right; font-family:monospace; color:#fbbf24; font-weight:700;">${r.monthlyPay > 0 ? fmt(r.monthlyPay) : '—'}</td>
@@ -5359,6 +5457,7 @@ export async function GET(request: Request) {
                       <td ${tdL} style="padding:10px 12px; font-weight:900; color:#2dd4bf; font-size:11px; text-transform:uppercase; letter-spacing:1px;">TOTAL</td>
                       ${weekWindows.map(() => `<td></td>`).join('')}
                       <td style="padding:10px 8px; text-align:center; font-family:monospace; color:#e2e8f0; font-weight:900;">${fmt(monthlyQuotaCheckRows.reduce((s, r) => s + r.monthNet, 0))}</td>
+                      ${breakdownCellHtml('OFFICE_ROW', true, false)}
                       <td ${tdR} style="padding:10px 12px; text-align:right; font-family:monospace; color:#6ee7b7; font-weight:900;">${fmt(monthlyPayRows.reduce((s, r) => s + r.dailyPay, 0))}</td>
                       <td ${tdR} style="padding:10px 12px; text-align:right; font-family:monospace; color:#6ee7b7; font-weight:900;">${fmt(monthlyPayRows.reduce((s, r) => s + r.weeklyPay, 0))}</td>
                       <td ${tdR} style="padding:10px 12px; text-align:right; font-family:monospace; color:#fbbf24; font-weight:900;">${fmt(monthlyPayRows.reduce((s, r) => s + r.monthlyPay, 0))}</td>
@@ -5367,7 +5466,7 @@ export async function GET(request: Request) {
                   </tbody>
                 </table>
               </div>
-              <p style="margin:-2px 2px 28px 2px; color:#64748b; font-size:10px; line-height:1.5;">Quota basis = <strong>COLLECTIONS</strong>, generic net only: each payment counts only for its generic − discount share of the linked SO (branded never counts, the whole discount is treated as generic discount; payments with no linked SO don't count). <strong>CASH, ONLINE and DATED cheques count</strong> — a cheque counts when its cheque date is on/before the day it was collected; post-dated cheques (PDC) don't count and are listed in amber as "not counted". Collections are dated by report date, office accounts excluded. Sales are not used for incentives. Agent daily quota = agent_weekly_quota ÷ 6 (Mon–Sat). Monthly quota = daily quota × ${workingDaysInMonth} working days. <strong>OFFICE</strong> row = everyone's generic-net <strong>cash + online</strong> collections combined vs the branch's daily generic quota (weekly = daily × 6, monthly = daily × ${workingDaysInMonth}) — cheques don't count for the office, only for agents — same ₱200 / ₱500 / ₱1,000. Payout: +₱${OFFICE_DAILY_INCENTIVE} per Mon–Sat day hit, +₱${OFFICE_WEEKLY_INCENTIVE} per week hit, +₱${OFFICE_MONTHLY_INCENTIVE} if the month is hit. They all stack. <strong>Daily ₱ and Weekly ₱ were already listed in this month's Saturday Weekly Reports</strong> (weeks whose Saturday falls in ${monthLabel}, each judged on its full Sun–Sat week); only <strong>Monthly ₱</strong> is new here. A week ending next month shows "paid next month" and is counted there. Each week cell shows this month's slice of generic-net collections, with "(x/7)" and the full-week total for a split week.</p>
+              <p style="margin:-2px 2px 28px 2px; color:#64748b; font-size:10px; line-height:1.5;">Quota basis = <strong>COLLECTIONS</strong>, generic net only: each payment counts only for its generic − discount share of the linked SO (branded never counts, the whole discount is treated as generic discount; payments with no linked SO don't count). <strong>CASH, ONLINE and DATED cheques count</strong> — a cheque counts when its cheque date is on/before the day it was collected; post-dated cheques (PDC) don't count and are listed in amber as "not counted". Collections are dated by report date, office accounts excluded. Sales are not used for incentives. Agent daily quota = agent_weekly_quota ÷ 6 (Mon–Sat). <strong>Breakdown</strong> = each row's generic-net collections for the month by method (✓ counted, ✗ not counted); the ✓ lines add up to its Counted figure — agents count cash, online and dated cheques, the OFFICE row cash and online only. Monthly quota = daily quota × ${workingDaysInMonth} working days. <strong>OFFICE</strong> row = everyone's generic-net <strong>cash + online</strong> collections combined vs the branch's daily generic quota (weekly = daily × 6, monthly = daily × ${workingDaysInMonth}) — cheques don't count for the office, only for agents — same ₱200 / ₱500 / ₱1,000. Payout: +₱${OFFICE_DAILY_INCENTIVE} per Mon–Sat day hit, +₱${OFFICE_WEEKLY_INCENTIVE} per week hit, +₱${OFFICE_MONTHLY_INCENTIVE} if the month is hit. They all stack. <strong>Daily ₱ and Weekly ₱ were already listed in this month's Saturday Weekly Reports</strong> (weeks whose Saturday falls in ${monthLabel}, each judged on its full Sun–Sat week); only <strong>Monthly ₱</strong> is new here. A week ending next month shows "paid next month" and is counted there. Each week cell shows this month's slice of generic-net collections, with "(x/7)" and the full-week total for a split week.</p>
               ` : ''}
 
               <!-- AGENT COLLECTIONS -->
@@ -5382,7 +5481,7 @@ export async function GET(request: Request) {
                       <th style="padding:9px 7px; text-align:right; background:#1e293b; color:#94a3b8; font-size:10px; text-transform:uppercase; letter-spacing:0.5px;">Discount</th>
                       <th style="padding:9px 7px; text-align:right; background:#134e4a; color:#5eead4; font-size:11px; text-transform:uppercase; letter-spacing:1px;">Generic Net<br><span style="font-size:8px; letter-spacing:0; text-transform:none; color:#99f6e4;">quota basis · cash, online, dated chq</span></th>
                       <th style="padding:9px 7px; text-align:right; background:#1e293b; color:#94a3b8; font-size:10px; text-transform:uppercase; letter-spacing:0.5px;">Cash</th>
-                      <th style="padding:9px 7px; text-align:right; background:#1e293b; color:#94a3b8; font-size:10px; text-transform:uppercase; letter-spacing:0.5px;">Cheque</th>
+                      <th style="padding:9px 7px; text-align:right; background:#1e293b; color:#94a3b8; font-size:10px; text-transform:uppercase; letter-spacing:0.5px;">Cheque<br><span style="font-size:8px; letter-spacing:0; text-transform:none; color:#64748b;">dated</span></th>
                       <th style="padding:9px 7px; text-align:right; background:#1e293b; color:#94a3b8; font-size:10px; text-transform:uppercase; letter-spacing:0.5px;">Online</th>
                       <th style="padding:9px 7px; text-align:right; background:#1e293b; color:#94a3b8; font-size:10px; text-transform:uppercase; letter-spacing:0.5px;">Total</th>
                       <th style="padding:9px 7px; text-align:right; background:#422006; color:#fbbf24; font-size:11px; text-transform:uppercase; letter-spacing:1px;">PDC<br><span style="font-size:8px; letter-spacing:0; text-transform:none; color:#fcd34d;">not included</span></th>
@@ -5422,6 +5521,16 @@ export async function GET(request: Request) {
                         <td style="padding:9px 7px; text-align:right; font-family:monospace; color:#7dd3fc; font-weight:900;">${fmt(to)}</td>
                         <td style="padding:9px 7px; text-align:right; font-family:monospace; color:#c4b5fd; font-weight:900;">${fmt(tc + tch + to)}</td>
                         <td style="padding:9px 7px; text-align:right; font-family:monospace; color:#fbbf24; background:#1c1203; font-weight:900;">${fmt(agentCollRows.reduce((s, r) => s + r.pdc, 0))}</td>
+                      </tr>
+                      <tr style="background:#082f49; border-top:1px solid #0ea5e9;">
+                        <td style="text-align:left; padding:9px 7px; font-weight:900; color:#7dd3fc; font-size:11px; text-transform:uppercase; letter-spacing:1px;">🏢 OFFICE<br><span style="font-weight:400; font-size:9px; text-transform:none; letter-spacing:0; color:#94a3b8;">quota basis · cash + online only</span></td>
+                        <td colspan="3" style="padding:9px 7px; text-align:right; font-size:10px; color:#64748b;">cheques don't count for the office</td>
+                        <td style="padding:9px 7px; text-align:right; font-family:monospace; color:#7dd3fc; font-weight:900; background:#042f2e;">${fmt(officeBreakdown.cash + officeBreakdown.online)}</td>
+                        <td style="padding:9px 7px; text-align:right; font-family:monospace; color:#6ee7b7; font-weight:900;">${fmt(tc)}</td>
+                        <td style="padding:9px 7px; text-align:right; font-family:monospace; color:#64748b; text-decoration:line-through;">${fmt(tch)}</td>
+                        <td style="padding:9px 7px; text-align:right; font-family:monospace; color:#7dd3fc; font-weight:900;">${fmt(to)}</td>
+                        <td style="padding:9px 7px; text-align:right; font-family:monospace; color:#c4b5fd; font-weight:900;">${fmt(tc + to)}</td>
+                        <td style="padding:9px 7px; text-align:right; font-family:monospace; color:#64748b; text-decoration:line-through;">${fmt(agentCollRows.reduce((s, r) => s + r.pdc, 0))}</td>
                       </tr>`;
                     })()}
                   </tbody>
@@ -5429,7 +5538,7 @@ export async function GET(request: Request) {
               </div>
               ${(() => {
                 const ua = agentCollRows.reduce((s, r) => s + r.unallocated, 0);
-                return `<p style="margin:-20px 2px 28px 2px; color:#64748b; font-size:10px; line-height:1.5;">Generic / Branded / Discount on collections are split pro-rata from each payment's linked SO. <strong>Generic Net (generic − discount) is what the Agent Quota Checker uses</strong>, counting CASH, ONLINE and DATED cheques (cheque date on/before the collection date). Post-dated cheques are NOT included in Cheque, Total or the quota — their full amount is shown on its own in the amber PDC column so you can see what's pending. Branded never raises the quota.${ua > 0 ? ` ${fmt(ua)} came from payments with no linked SO (legacy / standalone), so it's in the Total but not in the split, and doesn't count toward the quota.` : ''}</p>`;
+                return `<p style="margin:-20px 2px 28px 2px; color:#64748b; font-size:10px; line-height:1.5;">Generic / Branded / Discount on collections are split pro-rata from each payment's linked SO. <strong>Generic Net (generic − discount) is what the Agent Quota Checker uses</strong>, counting CASH, ONLINE and DATED cheques (cheque date on/before the collection date). Post-dated cheques are NOT included in Cheque, Total or the quota — their full amount is shown on its own in the amber PDC column so you can see what's pending. Branded never raises the quota. The <strong>🏢 OFFICE</strong> row under TOTAL is the branch quota's basis: cash + online only (generic net) — cheques and PDCs are crossed out because they don't count for the office; it matches the OFFICE row's Counted figure in the Agent Quota Checker.${ua > 0 ? ` ${fmt(ua)} came from payments with no linked SO (legacy / standalone), so it's in the Total but not in the split, and doesn't count toward the quota.` : ''}</p>`;
               })()}
 
 
