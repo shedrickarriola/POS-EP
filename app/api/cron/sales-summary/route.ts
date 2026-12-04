@@ -49,6 +49,170 @@ export async function GET(request: Request) {
         return names.get(k) || (k.includes('@') ? k : ids.includes(k) ? 'Unknown user' : k);
       };
     };
+
+    // ── KEY CLIENTS (Weekly / Monthly office reports) ──
+    // Same idea as the Yearly "Top 10 Clients per Agent": for each agent, their 10 biggest clients
+    // this period, so you can see which key clients are being kept up and how they're performing.
+    //  • Sales     = SOs created this period (orders.total_amount), office accounts excluded
+    //  • Collected = payments this period from that client on that agent's SOs (PDCs excluded;
+    //                payments with no linked SO go under MAIN OFFICE by customer name)
+    //  • Still Owed = remaining balance TODAY on ALL that client's open SOs with that agent (any date)
+    // Ranked by Sales, then Collected — a client who only paid this period still shows if there's room.
+    // Returns '' on any problem so it can never break the rest of the report.
+    const buildKeyClientsHtml = (opts: {
+      orders: any[];
+      payments: any[];
+      openOrders: any[];
+      isOfficeOrder: (o: any) => boolean;
+      isOfficePayment: (p: any) => boolean;
+      isPdc: (p: any) => boolean;
+      periodWord: string; // 'week' | 'month'
+    }): string => {
+      try {
+        const kcFmt = (n: number) =>
+          `₱${Number(n || 0).toLocaleString('en-PH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+        const kcPct = (part: number, whole: number) => (whole > 0 ? `${((part / whole) * 100).toFixed(1)}%` : '—');
+        const kcEsc = (s: any) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        const agentKeyOf = (name: any) => String(name || 'MAIN OFFICE').trim().toUpperCase();
+
+        type KcClient = { client: string; sales: number; soCount: number; paid: number; owed: number };
+        type KcAgent = { name: string; sales: number; paid: number; clients: Map<string, KcClient> };
+        const agents = new Map<string, KcAgent>();
+        const getAgent = (rawName: any) => {
+          const key = agentKeyOf(rawName);
+          if (!agents.has(key))
+            agents.set(key, { name: String(rawName || 'MAIN OFFICE').trim() || 'MAIN OFFICE', sales: 0, paid: 0, clients: new Map() });
+          return { key, a: agents.get(key)! };
+        };
+        const getClient = (a: KcAgent, client: string) => {
+          if (!a.clients.has(client)) a.clients.set(client, { client, sales: 0, soCount: 0, paid: 0, owed: 0 });
+          return a.clients.get(client)!;
+        };
+
+        // Sales this period
+        (opts.orders || [])
+          .filter((o: any) => !opts.isOfficeOrder(o))
+          .forEach((o: any) => {
+            const { a } = getAgent(o.agent);
+            const amt = Number(o.total_amount || 0);
+            a.sales += amt;
+            const c = getClient(a, String(o.client_name || 'WALK-IN').trim());
+            c.sales += amt;
+            c.soCount += 1;
+          });
+
+        // Collections this period (PDCs excluded)
+        (opts.payments || [])
+          .filter((p: any) => !opts.isOfficePayment(p) && !opts.isPdc(p))
+          .forEach((p: any) => {
+            const { a } = getAgent((p.orders as any)?.agent);
+            const amt = Number(p.amount || 0);
+            a.paid += amt;
+            getClient(a, String((p.orders as any)?.client_name || p.customer_name || 'WALK-IN').trim()).paid += amt;
+          });
+
+        // Still owed today on open SOs (any date) — only attached to clients already listed above
+        const owedMap = new Map<string, number>();
+        (opts.openOrders || []).forEach((o: any) => {
+          const k = `${agentKeyOf(o.agent)}__${String(o.client_name || 'WALK-IN').trim()}`;
+          owedMap.set(k, (owedMap.get(k) || 0) + Number(o.remaining_balance || 0));
+        });
+        agents.forEach((a, key) => {
+          a.clients.forEach((c) => {
+            c.owed = owedMap.get(`${key}__${c.client}`) || 0;
+          });
+        });
+
+        const groups = Array.from(agents.entries())
+          .map(([key, a]) => {
+            const all = Array.from(a.clients.values())
+              .filter((c) => c.sales > 0 || c.paid > 0)
+              .sort((x, y) => y.sales - x.sales || y.paid - x.paid);
+            const top = all.slice(0, 10);
+            return {
+              key,
+              name: a.name,
+              isHouse: key === 'MAIN OFFICE',
+              top,
+              allCount: all.length,
+              agentSales: a.sales,
+              agentPaid: a.paid,
+              topSales: top.reduce((s, c) => s + c.sales, 0),
+              topPaid: top.reduce((s, c) => s + c.paid, 0),
+              topOwed: top.reduce((s, c) => s + c.owed, 0),
+              topSoCount: top.reduce((s, c) => s + c.soCount, 0),
+            };
+          })
+          .filter((g) => g.top.length > 0)
+          .sort(
+            (x, y) => Number(x.isHouse) - Number(y.isHouse) || y.agentSales - x.agentSales || y.agentPaid - x.agentPaid
+          );
+
+        const thBase = 'padding:10px 12px; background:#1e293b; color:#94a3b8; font-size:11px; text-transform:uppercase; letter-spacing:1px;';
+        const title = `<h3 style="color:#fbbf24; font-size:12px; font-weight:700; letter-spacing:2px; text-transform:uppercase; margin:0 0 12px 0;">⭐ Key Clients — Top 10 per Agent <span style="font-size:9px; color:#64748b; letter-spacing:1px;">(this ${opts.periodWord}, by sales)</span></h3>`;
+        if (groups.length === 0)
+          return `
+              <!-- KEY CLIENTS -->
+              ${title}
+              <p style="margin:0 0 28px 0; color:#64748b; font-size:12px; font-style:italic;">No client sales or collections recorded this ${opts.periodWord}.</p>`;
+
+        const rowsHtml = groups
+          .map((g) => {
+            const header = `
+                    <tr style="background:#422006; border-top:2px solid #f59e0b;">
+                      <td colspan="3" style="padding:9px 12px; font-weight:900; color:#fcd34d; font-size:12px; text-transform:uppercase; letter-spacing:1px;">👤 ${kcEsc(g.name)}${g.isHouse ? ' <span style="font-weight:400; font-size:10px; text-transform:none; letter-spacing:0; color:#d97706;">(no agent on SO)</span>' : ''}</td>
+                      <td colspan="3" style="padding:9px 12px; text-align:right; font-size:11px; color:#fbbf24;">${g.allCount} client${g.allCount === 1 ? '' : 's'} • ${kcFmt(g.agentSales)} sales • ${kcFmt(g.agentPaid)} collected</td>
+                    </tr>`;
+            const body = g.top
+              .map(
+                (c, i) => `
+                    <tr style="background:${i % 2 === 0 ? '#0f172a' : '#1e293b'};">
+                      <td style="padding:8px 12px; text-align:center; color:#64748b;">${i + 1}</td>
+                      <td style="padding:8px 12px; font-weight:700; color:#e2e8f0;">${kcEsc(c.client)}</td>
+                      <td style="padding:8px 12px; text-align:center; color:#94a3b8;">${c.soCount || '—'}</td>
+                      <td style="padding:8px 12px; text-align:right; font-family:monospace; font-weight:700; color:#c4b5fd;">${c.sales > 0 ? kcFmt(c.sales) : '—'}</td>
+                      <td style="padding:8px 12px; text-align:right; font-family:monospace; color:#6ee7b7;">${c.paid > 0 ? kcFmt(c.paid) : '—'}</td>
+                      <td style="padding:8px 12px; text-align:right; font-family:monospace; font-weight:${c.owed > 0 ? '700' : '400'}; color:${c.owed > 0 ? '#f87171' : '#475569'};">${c.owed > 0 ? kcFmt(c.owed) : '—'}</td>
+                    </tr>`
+              )
+              .join('');
+            const footer = `
+                    <tr style="background:#1e293b; border-bottom:2px solid #f59e0b;">
+                      <td colspan="2" style="padding:8px 12px; font-weight:800; color:#fbbf24; font-size:10px; text-transform:uppercase; letter-spacing:1px;">Top ${g.top.length} total — ${kcPct(g.topSales, g.agentSales)} of ${kcEsc(g.name)}'s sales</td>
+                      <td style="padding:8px 12px; text-align:center; font-weight:700; color:#fbbf24;">${g.topSoCount}</td>
+                      <td style="padding:8px 12px; text-align:right; font-family:monospace; font-weight:900; color:#c4b5fd;">${kcFmt(g.topSales)}</td>
+                      <td style="padding:8px 12px; text-align:right; font-family:monospace; font-weight:800; color:#6ee7b7;">${kcFmt(g.topPaid)}</td>
+                      <td style="padding:8px 12px; text-align:right; font-family:monospace; font-weight:800; color:${g.topOwed > 0 ? '#f87171' : '#475569'};">${g.topOwed > 0 ? kcFmt(g.topOwed) : '—'}</td>
+                    </tr>`;
+            return header + body + footer;
+          })
+          .join('');
+
+        return `
+              <!-- KEY CLIENTS -->
+              ${title}
+              <div style="overflow-x:auto; margin-bottom:8px;">
+                <table style="width:100%; border-collapse:collapse; font-size:13px;">
+                  <thead>
+                    <tr>
+                      <th style="${thBase} text-align:center;">#</th>
+                      <th style="${thBase} text-align:left;">Client</th>
+                      <th style="${thBase} text-align:center;"># SOs</th>
+                      <th style="${thBase} text-align:right;">Sales</th>
+                      <th style="${thBase} text-align:right;">Collected</th>
+                      <th style="${thBase} text-align:right;">Still Owed</th>
+                    </tr>
+                  </thead>
+                  <tbody>${rowsHtml}
+                  </tbody>
+                </table>
+              </div>
+              <p style="margin:0 2px 28px 2px; color:#64748b; font-size:10px; line-height:1.5;">Each agent's 10 biggest clients this ${opts.periodWord}, ranked by <strong>Sales</strong> (SOs created this ${opts.periodWord}), then by Collected. <strong>Collected</strong> = payments this ${opts.periodWord} from that client on that agent's SOs (can include payments on older SOs; post-dated cheques excluded). <strong>Still Owed</strong> = remaining balance today on <em>all</em> of that client's open SOs with that agent, whatever date they were made — red = follow up. The Top 10 row shows how much of the agent's sales depends on these clients. Office accounts excluded.</p>`;
+      } catch (kcErr: any) {
+        console.error('⚠️ Key Clients section failed:', kcErr);
+        return '';
+      }
+    };
     // Get reliable PHT date for today
     const { data: todayPHT, error: dateError } = await supabaseAdmin.rpc(
       'get_current_pht_date'
@@ -1196,7 +1360,6 @@ export async function GET(request: Request) {
                   <p style="margin:0;color:#64748b;font-size:14px;font-weight:500;">${reportDate}</p>
                 </div>
 
-                ${receivablesHtml}
                 <!-- ===== DAILY SALES SUMMARY CARDS ===== -->
                 <div style="padding:28px 32px 0 32px;">
                   <div style="display:flex;align-items:center;gap:8px;margin-bottom:18px;">
@@ -1437,6 +1600,7 @@ export async function GET(request: Request) {
                     : ''
                 }
 
+                ${receivablesHtml}
                 <!-- ===== DAILY SALES TABLE ===== -->
                 <div style="padding:28px 32px 0 32px;">
                   <div style="display:flex;align-items:center;gap:8px;margin-bottom:14px;">
@@ -3935,6 +4099,29 @@ export async function GET(request: Request) {
             })
             .sort((a, b) => b.sales - a.sales);
 
+          // ── KEY CLIENTS (top 10 per agent this week) ──
+          // Open SOs of any date feed the "Still Owed" column (same filter as the Monthly Receivables table).
+          let keyClientsHtmlW = '';
+          try {
+            const { data: keyOpenOrdersW } = await supabaseAdmin
+              .from('orders')
+              .select('client_name, agent, remaining_balance, status')
+              .eq('branch_id', b.id)
+              .or('status.neq.completed,status.is.null')
+              .gt('remaining_balance', 0);
+            keyClientsHtmlW = buildKeyClientsHtml({
+              orders: ordersData || [],
+              payments: paymentsData || [],
+              openOrders: keyOpenOrdersW || [],
+              isOfficeOrder,
+              isOfficePayment,
+              isPdc: isPostDatedCheque,
+              periodWord: 'week',
+            });
+          } catch (kcErrW: any) {
+            console.error(`⚠️ Weekly Key Clients failed for ${b.branch_name}:`, kcErrW);
+          }
+
           // ────────────────────────────────────────────
           // BUILD HTML FOR THIS BRANCH
           // ────────────────────────────────────────────
@@ -4513,6 +4700,8 @@ export async function GET(request: Request) {
                 const ua = agentCollRows.reduce((s, r) => s + r.unallocated, 0);
                 return `<p style="margin:-20px 2px 28px 2px; color:#64748b; font-size:10px; line-height:1.5;">Generic / Branded / Discount on collections are split pro-rata from each payment's linked SO. <strong>Generic Net (generic − discount) is what the Agent Quota Checker uses</strong>, counting CASH, ONLINE and DATED cheques (cheque date on/before the collection date). Post-dated cheques are NOT included in Cheque, Total or the quota — their full amount is shown on its own in the amber PDC column so you can see what's pending. Branded never raises the quota. The <strong>🏢 OFFICE</strong> row under TOTAL is the branch quota's basis: cash + online only (generic net) — cheques and PDCs are crossed out because they don't count for the office; it matches the OFFICE row's Counted figure in the Agent Quota Checker.${ua > 0 ? ` ${fmt(ua)} came from payments with no linked SO (legacy / standalone), so it's in the Total but not in the split, and doesn't count toward the quota.` : ''}</p>`;
               })()}
+
+              ${keyClientsHtmlW}
 
               ${
                 onlinePayments.length > 0
@@ -5399,6 +5588,18 @@ export async function GET(request: Request) {
           const notYetDueReceivables = receivableRows.filter((r) => !r.isOverdue && r.dueDate).reduce((s, r) => s + r.remainingBalance, 0);
           const noDueDateReceivables = receivableRows.filter((r) => !r.dueDate).reduce((s, r) => s + r.remainingBalance, 0);
 
+          // ── KEY CLIENTS (top 10 per agent this month) ──
+          // "Still Owed" reuses receivableOrdersRaw above (open SOs of any date) — read only.
+          const keyClientsHtmlM = buildKeyClientsHtml({
+            orders: ordersData || [],
+            payments: paymentsData || [],
+            openOrders: receivableOrdersRaw || [],
+            isOfficeOrder,
+            isOfficePayment,
+            isPdc: isPostDatedCheque,
+            periodWord: 'month',
+          });
+
           // ── HTML helpers ──
           const fmt = (n: number) => `₱${n.toLocaleString('en-PH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
           const tdR = `style="padding:8px 12px; text-align:right; font-family:monospace;"`;
@@ -5824,6 +6025,7 @@ export async function GET(request: Request) {
                 return `<p style="margin:-20px 2px 28px 2px; color:#64748b; font-size:10px; line-height:1.5;">Generic / Branded / Discount on collections are split pro-rata from each payment's linked SO. <strong>Generic Net (generic − discount) is what the Agent Quota Checker uses</strong>, counting CASH, ONLINE and DATED cheques (cheque date on/before the collection date). Post-dated cheques are NOT included in Cheque, Total or the quota — their full amount is shown on its own in the amber PDC column so you can see what's pending. Branded never raises the quota. The <strong>🏢 OFFICE</strong> row under TOTAL is the branch quota's basis: cash + online only (generic net) — cheques and PDCs are crossed out because they don't count for the office; it matches the OFFICE row's Counted figure in the Agent Quota Checker.${ua > 0 ? ` ${fmt(ua)} came from payments with no linked SO (legacy / standalone), so it's in the Total but not in the split, and doesn't count toward the quota.` : ''}</p>`;
               })()}
 
+              ${keyClientsHtmlM}
 
               ${onlinePayments.length > 0 ? `
               <!-- ONLINE PAYMENTS -->
