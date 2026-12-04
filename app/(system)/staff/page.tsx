@@ -32,6 +32,23 @@ import {
   Moon,
 } from 'lucide-react';
 
+// ==================== CHEQUE DATE GUARD ====================
+// A cheque cannot be dated earlier than the order it pays for. Catches
+// year typos (e.g. 2026-01-23 keyed in when the cheque says 2027-01-23).
+// Both values are YYYY-MM-DD, so a plain string compare is a date compare.
+// Returns an error message, or null when OK / nothing to compare.
+const getChequeDateError = (
+  chequeDate: string | null | undefined,
+  orderDate: string | null | undefined
+): string | null => {
+  if (!chequeDate || !orderDate) return null;
+  const orderDay = String(orderDate).slice(0, 10);
+  if (chequeDate < orderDay) {
+    return `Cheque date (${chequeDate}) is earlier than the order date (${orderDay}). Please check the year.`;
+  }
+  return null;
+};
+
 // ==================== THEME (LIGHT/DARK) ====================
 // Scoped light-mode overrides for the dark-first Tailwind classes used
 // throughout this file. Applied only when an ancestor has data-theme="light";
@@ -2432,6 +2449,22 @@ export default function StaffDashboard() {
       return;
     }
 
+    // ←←← NEW: Cheque date cannot be earlier than the order creation date
+    if (paymentMethodModal === 'CHEQUE') {
+      if (!chequeDateModal) {
+        triggerToast('Cheque date is REQUIRED for CHEQUE payments', 'error');
+        return;
+      }
+      const chequeDateError = getChequeDateError(
+        chequeDateModal,
+        selectedCollectionOrder.created_date_pht
+      );
+      if (chequeDateError) {
+        triggerToast(chequeDateError, 'error');
+        return;
+      }
+    }
+
     setIsSubmittingPayment(true);
 
     try {
@@ -2562,7 +2595,8 @@ export default function StaffDashboard() {
             client_name,
             status,
             remaining_balance,
-            total_amount
+            total_amount,
+            created_date_pht
           )
         `
         )
@@ -2691,6 +2725,23 @@ export default function StaffDashboard() {
     if (noChange) {
       setIsChangingPaymentMethod(false);
       return;
+    }
+
+    // Cheque date cannot be earlier than the linked order's creation date
+    // (legacy payments with no order have nothing to compare against)
+    if (pendingPaymentMethod === 'CHEQUE') {
+      if (!pendingChequeDate) {
+        triggerToast('Cheque date is REQUIRED for CHEQUE payments', 'error');
+        return;
+      }
+      const chequeDateError = getChequeDateError(
+        pendingChequeDate,
+        selectedDayPayment.orders?.created_date_pht
+      );
+      if (chequeDateError) {
+        triggerToast(chequeDateError, 'error');
+        return;
+      }
     }
 
     try {
@@ -9520,14 +9571,31 @@ export default function StaffDashboard() {
                 {paymentMethodModal === 'CHEQUE' && (
                   <div>
                     <label className="text-xs font-black text-slate-500 block mb-2">
-                      CHEQUE DATE
+                      CHEQUE DATE{' '}
+                      <span className="text-red-400">*required</span>
                     </label>
                     <input
                       type="date"
                       value={chequeDateModal}
+                      min={
+                        selectedCollectionOrder.created_date_pht?.slice(0, 10) ||
+                        undefined
+                      }
                       onChange={(e) => setChequeDateModal(e.target.value)}
                       className="w-full bg-slate-950 border border-white/10 rounded-xl px-4 py-3"
                     />
+                    {getChequeDateError(
+                      chequeDateModal,
+                      selectedCollectionOrder.created_date_pht
+                    ) && (
+                      <p className="text-[11px] font-bold text-red-400 mt-2">
+                        ⚠️{' '}
+                        {getChequeDateError(
+                          chequeDateModal,
+                          selectedCollectionOrder.created_date_pht
+                        )}
+                      </p>
+                    )}
                   </div>
                 )}
 
@@ -9556,7 +9624,13 @@ export default function StaffDashboard() {
                     (paymentAmount <= 0 &&
                       Number(selectedCollectionOrder?.remaining_balance || 0) >
                         0) ||
-                    isSubmittingPayment
+                    isSubmittingPayment ||
+                    (paymentMethodModal === 'CHEQUE' && !chequeDateModal) ||
+                    (paymentMethodModal === 'CHEQUE' &&
+                      !!getChequeDateError(
+                        chequeDateModal,
+                        selectedCollectionOrder?.created_date_pht
+                      ))
                   }
                   className="w-full py-4 bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-700 text-white font-black text-sm uppercase tracking-widest rounded-xl"
                 >
@@ -10070,14 +10144,33 @@ export default function StaffDashboard() {
                   {pendingPaymentMethod === 'CHEQUE' && (
                     <div className="mt-3">
                       <label className="text-xs font-black text-slate-400 mb-2 block">
-                        CHEQUE DATE
+                        CHEQUE DATE{' '}
+                        <span className="text-red-400">*required</span>
                       </label>
                       <input
                         type="date"
                         value={pendingChequeDate}
+                        min={
+                          selectedDayPayment.orders?.created_date_pht?.slice(
+                            0,
+                            10
+                          ) || undefined
+                        }
                         onChange={(e) => setPendingChequeDate(e.target.value)}
                         className="w-full bg-slate-900 border border-white/10 rounded-xl px-4 py-3 text-sm text-white outline-none focus:border-amber-400/50"
                       />
+                      {getChequeDateError(
+                        pendingChequeDate,
+                        selectedDayPayment.orders?.created_date_pht
+                      ) && (
+                        <p className="text-[11px] font-bold text-red-400 mt-2">
+                          ⚠️{' '}
+                          {getChequeDateError(
+                            pendingChequeDate,
+                            selectedDayPayment.orders?.created_date_pht
+                          )}
+                        </p>
+                      )}
                     </div>
                   )}
 
