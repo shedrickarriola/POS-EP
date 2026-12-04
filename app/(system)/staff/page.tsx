@@ -264,6 +264,10 @@ export default function StaffDashboard() {
   // === DAILY RECEIVABLES (admin accounts + OFFICE branches only) ===
   const [dailyReceivables, setDailyReceivables] = useState<any[]>([]);
   const [dailyReceivablesLoading, setDailyReceivablesLoading] = useState(false);
+  // === UPCOMING RECEIVABLES (post-dated cheques, cheque_date > today) ===
+  const [showUpcomingModal, setShowUpcomingModal] = useState(false);
+  const [upcomingCheques, setUpcomingCheques] = useState<any[]>([]);
+  const [upcomingLoading, setUpcomingLoading] = useState(false);
   const [checkingReceivableId, setCheckingReceivableId] = useState<
     string | null
   >(null);
@@ -2097,6 +2101,75 @@ export default function StaffDashboard() {
   // CASH + ONLINE = payments recorded today.
   // CHEQUE = cheques whose CHEQUE DATE is today (whenever they were recorded),
   // since that is the day the cheque actually becomes receivable.
+  // created_by may hold a profile id or an email — attach the person's name
+  // as created_by_name (falls back to the raw value)
+  const attachCreatorNames = async (rows: any[]) => {
+    const creators = [
+      ...new Set(rows.map((r: any) => r.created_by).filter(Boolean)),
+    ].map(String);
+    if (creators.length) {
+      const nameMap: Record<string, string> = {};
+      const ids = creators.filter((c) => /^[0-9a-f-]{36}$/i.test(c));
+      const emails = creators.filter((c) => c.includes('@'));
+      if (ids.length) {
+        const { data: byId } = await supabase
+          .from('profiles')
+          .select('id, full_name, email')
+          .in('id', ids);
+        (byId || []).forEach((pr: any) => {
+          nameMap[pr.id] = pr.full_name || pr.email;
+        });
+      }
+      if (emails.length) {
+        const { data: byEmail } = await supabase
+          .from('profiles')
+          .select('full_name, email')
+          .in('email', emails);
+        (byEmail || []).forEach((pr: any) => {
+          nameMap[pr.email] = pr.full_name || pr.email;
+        });
+      }
+      rows.forEach((r: any) => {
+        r.created_by_name = nameMap[String(r.created_by)] || r.created_by;
+      });
+    }
+  };
+
+  // === UPCOMING RECEIVABLES: post-dated cheques (cheque date after today) ===
+  const fetchUpcomingCheques = async (branchId: string) => {
+    if (!branchId) return;
+    const today = new Date().toISOString().split('T')[0];
+    setUpcomingLoading(true);
+    try {
+      const { data, error } = await supabase
+        .from('daily_payments')
+        .select(
+          `
+          id, amount, payment_method, cheque_date, pr_number, customer_name,
+          notes, created_at, report_date, created_by, order_id,
+          orders ( order_number, client_name )
+        `
+        )
+        .eq('branch_id', branchId)
+        .eq('payment_method', 'CHEQUE')
+        .gt('cheque_date', today)
+        .order('cheque_date', { ascending: true })
+        .order('created_at', { ascending: true });
+      if (error) throw error;
+      const rows: any[] = data || [];
+      await attachCreatorNames(rows);
+      setUpcomingCheques(rows);
+    } catch (err: any) {
+      console.error('Upcoming receivables error:', err);
+      triggerToast(
+        'Failed to load Upcoming Receivables: ' + err.message,
+        'error'
+      );
+    } finally {
+      setUpcomingLoading(false);
+    }
+  };
+
   const fetchDailyReceivables = async (branchId: string) => {
     if (!branchId) return;
     const today = new Date().toISOString().split('T')[0];
@@ -2137,36 +2210,7 @@ export default function StaffDashboard() {
           String(a.created_at || '').localeCompare(String(b.created_at || ''))
       );
 
-      // created_by may hold a profile id or an email — show the person's name
-      const creators = [
-        ...new Set(rows.map((r: any) => r.created_by).filter(Boolean)),
-      ].map(String);
-      if (creators.length) {
-        const nameMap: Record<string, string> = {};
-        const ids = creators.filter((c) => /^[0-9a-f-]{36}$/i.test(c));
-        const emails = creators.filter((c) => c.includes('@'));
-        if (ids.length) {
-          const { data: byId } = await supabase
-            .from('profiles')
-            .select('id, full_name, email')
-            .in('id', ids);
-          (byId || []).forEach((pr: any) => {
-            nameMap[pr.id] = pr.full_name || pr.email;
-          });
-        }
-        if (emails.length) {
-          const { data: byEmail } = await supabase
-            .from('profiles')
-            .select('full_name, email')
-            .in('email', emails);
-          (byEmail || []).forEach((pr: any) => {
-            nameMap[pr.email] = pr.full_name || pr.email;
-          });
-        }
-        rows.forEach((r: any) => {
-          r.created_by_name = nameMap[String(r.created_by)] || r.created_by;
-        });
-      }
+      await attachCreatorNames(rows);
       setDailyReceivables(rows);
     } catch (err: any) {
       console.error('Daily receivables error:', err);
@@ -5290,7 +5334,6 @@ export default function StaffDashboard() {
                 const cashTotal = sumOf('CASH');
                 const onlineTotal = sumOf('ONLINE');
                 const chequeTotal = sumOf('CHEQUE');
-                const grandTotal = cashTotal + onlineTotal + chequeTotal;
                 const peso = (n: number) =>
                   `₱${n.toLocaleString(undefined, {
                     minimumFractionDigits: 2,
@@ -5416,10 +5459,6 @@ export default function StaffDashboard() {
                           <span className="text-white">{peso(chequeTotal)}</span>
                         </span>
                         <span className="px-3 py-1 rounded-xl bg-slate-950 border border-white/10">
-                          <span className="text-amber-400">TOTAL</span>{' '}
-                          <span className="text-white">{peso(grandTotal)}</span>
-                        </span>
-                        <span className="px-3 py-1 rounded-xl bg-slate-950 border border-white/10">
                           <span className="text-slate-400">CHECKED</span>{' '}
                           <span
                             className={
@@ -5432,6 +5471,16 @@ export default function StaffDashboard() {
                             {checkedCount}/{dailyReceivables.length}
                           </span>
                         </span>
+                        <button
+                          onClick={() => {
+                            setShowUpcomingModal(true);
+                            if (selectedBranch?.id)
+                              fetchUpcomingCheques(selectedBranch.id);
+                          }}
+                          className="px-3 py-1 rounded-xl bg-purple-500 hover:bg-purple-400 text-white text-[11px] font-black whitespace-nowrap"
+                        >
+                          📅 UPCOMING RECEIVABLES
+                        </button>
                         <button
                           onClick={() =>
                             selectedBranch?.id &&
@@ -9946,6 +9995,163 @@ export default function StaffDashboard() {
             </div>
           </div>
         )}
+        {/* ==================== UPCOMING RECEIVABLES (PDC) MODAL ==================== */}
+        {showUpcomingModal &&
+          isAdmin &&
+          selectedBranch?.is_office_use &&
+          (() => {
+            const today = new Date().toISOString().split('T')[0];
+            const peso = (n: number) =>
+              `₱${n.toLocaleString(undefined, {
+                minimumFractionDigits: 2,
+                maximumFractionDigits: 2,
+              })}`;
+            const daysUntil = (d: string) =>
+              Math.round((Date.parse(d) - Date.parse(today)) / 86400000);
+            const total = upcomingCheques.reduce(
+              (s: number, p: any) => s + Number(p.amount || 0),
+              0
+            );
+            const next7Total = upcomingCheques
+              .filter((p: any) => daysUntil(p.cheque_date) <= 7)
+              .reduce((s: number, p: any) => s + Number(p.amount || 0), 0);
+            return (
+              <div className="fixed inset-0 z-[3000] flex items-center justify-center bg-slate-950/80 backdrop-blur-sm p-4">
+                <div className="bg-slate-900 border border-white/10 rounded-2xl w-full max-w-5xl max-h-[85vh] flex flex-col p-6">
+                  <div className="flex flex-wrap justify-between items-start gap-3 mb-4">
+                    <div>
+                      <h2 className="text-lg font-black text-purple-400 uppercase tracking-tight">
+                        📅 Upcoming Receivables (PDC)
+                      </h2>
+                      <p className="text-[10px] text-slate-400 uppercase tracking-widest mt-0.5">
+                        {selectedBranch?.branch_name} — cheques dated after{' '}
+                        {today}
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 text-[11px] font-black">
+                      <span className="px-3 py-1 rounded-xl bg-slate-950 border border-white/10">
+                        <span className="text-slate-400">CHEQUES</span>{' '}
+                        <span className="text-white">
+                          {upcomingCheques.length}
+                        </span>
+                      </span>
+                      <span className="px-3 py-1 rounded-xl bg-slate-950 border border-white/10">
+                        <span className="text-amber-400">NEXT 7 DAYS</span>{' '}
+                        <span className="text-white">{peso(next7Total)}</span>
+                      </span>
+                      <span className="px-3 py-1 rounded-xl bg-slate-950 border border-white/10">
+                        <span className="text-purple-400">ALL PDC</span>{' '}
+                        <span className="text-white">{peso(total)}</span>
+                      </span>
+                      <button
+                        onClick={() =>
+                          selectedBranch?.id &&
+                          fetchUpcomingCheques(selectedBranch.id)
+                        }
+                        disabled={upcomingLoading}
+                        title="Refresh"
+                        className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-white"
+                      >
+                        <RefreshCw
+                          size={12}
+                          className={upcomingLoading ? 'animate-spin' : ''}
+                        />
+                      </button>
+                      <button
+                        onClick={() => setShowUpcomingModal(false)}
+                        className="text-slate-400 hover:text-white ml-1"
+                      >
+                        <X size={20} />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex-1 overflow-auto">
+                    <table className="w-full text-xs">
+                      <thead className="sticky top-0 bg-slate-950">
+                        <tr className="text-left text-[10px] font-black uppercase tracking-widest text-slate-400">
+                          <th className="px-3 py-2 whitespace-nowrap">
+                            Cheque Date
+                          </th>
+                          <th className="px-3 py-2 whitespace-nowrap">Due In</th>
+                          <th className="px-3 py-2">Client</th>
+                          <th className="px-3 py-2">SO#</th>
+                          <th className="px-3 py-2">PR#</th>
+                          <th className="px-3 py-2">Ref / Notes</th>
+                          <th className="px-3 py-2 whitespace-nowrap">
+                            Input By
+                          </th>
+                          <th className="px-3 py-2">Recorded</th>
+                          <th className="px-3 py-2 text-right">Amount</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-white/10">
+                        {upcomingCheques.length === 0 ? (
+                          <tr>
+                            <td
+                              colSpan={9}
+                              className="px-3 py-8 text-center text-slate-400"
+                            >
+                              {upcomingLoading
+                                ? 'Loading...'
+                                : 'No post-dated cheques.'}
+                            </td>
+                          </tr>
+                        ) : (
+                          upcomingCheques.map((p: any) => {
+                            const days = daysUntil(p.cheque_date);
+                            return (
+                              <tr key={p.id} className="hover:bg-slate-900">
+                                <td className="px-3 py-1.5 font-mono font-bold text-purple-400 whitespace-nowrap">
+                                  {p.cheque_date}
+                                </td>
+                                <td
+                                  className={`px-3 py-1.5 font-bold whitespace-nowrap ${
+                                    days <= 7
+                                      ? 'text-amber-400'
+                                      : 'text-slate-300'
+                                  }`}
+                                >
+                                  {days === 1 ? 'Tomorrow' : `${days} days`}
+                                </td>
+                                <td className="px-3 py-1.5 font-bold text-slate-200 whitespace-nowrap">
+                                  {p.orders?.client_name ||
+                                    p.customer_name ||
+                                    'LEGACY PAYMENT'}
+                                </td>
+                                <td className="px-3 py-1.5 font-mono text-amber-400 whitespace-nowrap">
+                                  {p.orders?.order_number || '—'}
+                                </td>
+                                <td className="px-3 py-1.5 font-mono text-slate-300 whitespace-nowrap">
+                                  {p.pr_number || '—'}
+                                </td>
+                                <td
+                                  className="px-3 py-1.5 text-slate-300 max-w-[220px] truncate"
+                                  title={p.notes || ''}
+                                >
+                                  {p.notes || '—'}
+                                </td>
+                                <td className="px-3 py-1.5 text-slate-200 whitespace-nowrap">
+                                  {p.created_by_name || p.created_by || '—'}
+                                </td>
+                                <td className="px-3 py-1.5 font-mono text-slate-400 whitespace-nowrap">
+                                  {p.report_date || '—'}
+                                </td>
+                                <td className="px-3 py-1.5 text-right font-mono font-bold text-white whitespace-nowrap">
+                                  {peso(Number(p.amount || 0))}
+                                </td>
+                              </tr>
+                            );
+                          })
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
+
         {/* COLLECTION PAYMENT MODAL */}
         {showCollectionModal && selectedCollectionOrder && (
           <div className="fixed inset-0 z-[3000] flex items-center justify-center bg-slate-950/80 backdrop-blur-sm p-4">
