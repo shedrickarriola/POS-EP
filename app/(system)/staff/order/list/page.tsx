@@ -271,6 +271,11 @@ export default function SalesOrderList() {
   const [endDate, setEndDate] = useState('');
   const [staffList, setStaffList] = useState<string[]>([]);
   const [selectedStaff, setSelectedStaff] = useState('');
+  // Agent reassignment (office branches only)
+  const [agentList, setAgentList] = useState<any[]>([]);
+  const [isEditingAgent, setIsEditingAgent] = useState<string | null>(null);
+  const [tempAgent, setTempAgent] = useState<string>('');
+  const [isSavingAgent, setIsSavingAgent] = useState(false);
   // Add this near your other useState hooks (like loading, orders, etc.)
   const [justMappedId, setJustMappedId] = useState<string | null>(null);
   // Near your other states (orders, loading, etc.)
@@ -382,7 +387,7 @@ export default function SalesOrderList() {
     const fetchBranches = async () => {
       const { data, error } = await supabase
         .from('branches')
-        .select('id, branch_name')
+        .select('id, branch_name, is_office_use')
         .order('branch_name', { ascending: true });
 
       if (error) {
@@ -848,6 +853,45 @@ export default function SalesOrderList() {
     }
   };
 
+  // 3. CHANGE AGENT (office branches only)
+  // orders.agent holds the agent's name; an empty selection saves NULL,
+  // which the office reports treat as MAIN OFFICE (no agent). Agent only
+  // affects attribution, not stock or daily sales totals, so this is a
+  // single-row update with no RPCs, no refetch and no page reload — the
+  // row is patched in local state.
+  const handleChangeAgent = async (order: any, newAgent: string) => {
+    const nextAgent = newAgent ? newAgent : null;
+    if ((order.agent || null) === nextAgent) {
+      setIsEditingAgent(null);
+      return;
+    }
+
+    setIsSavingAgent(true);
+    try {
+      const { error } = await supabase
+        .from('orders')
+        .update({ agent: nextAgent })
+        .eq('id', order.id);
+      if (error) throw error;
+
+      setOrders((prev) =>
+        prev.map((o) => (o.id === order.id ? { ...o, agent: nextAgent } : o))
+      );
+      setIsEditingAgent(null);
+      const flagId = `${order.id}-agent`;
+      setSuccessId(flagId);
+      setTimeout(
+        () => setSuccessId((prev) => (prev === flagId ? null : prev)),
+        1500
+      );
+    } catch (err: any) {
+      console.error('Agent update failed:', err);
+      alert(`Agent update failed: ${err.message || 'Check RLS permissions'}`);
+    } finally {
+      setIsSavingAgent(false);
+    }
+  };
+
   const [suggestions, setSuggestions] = useState<{ [key: string]: any[] }>({});
 
   const getSuggestions = async (item: any, branchId: string) => {
@@ -890,6 +934,112 @@ export default function SalesOrderList() {
 
   // Verification Helper button (Day View) is restricted to the auditor role
   const isAuditor = currentUser?.auditor === true;
+
+  // --- AGENT REASSIGNMENT (office branches only) ---
+  const isOfficeBranch = !!availableBranches.find(
+    (b) => String(b.id) === String(currentBranchId)
+  )?.is_office_use;
+  const canChangeAgent = isOfficeBranch && canVerify;
+
+  // One small query, only when viewing an office branch (re-runs only if
+  // the branch switches between office / non-office).
+  useEffect(() => {
+    if (!isOfficeBranch) {
+      setAgentList([]);
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      const { data, error } = await supabase
+        .from('profiles')
+        .select('id, full_name, email')
+        .eq('is_agent', true)
+        .order('full_name', { ascending: true });
+      if (cancelled) return;
+      if (error) {
+        console.error('Error loading agents:', error);
+        setAgentList([]);
+      } else {
+        setAgentList(data || []);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [isOfficeBranch]);
+
+  // Agent names for the dropdown. If an order already carries a name that
+  // isn't in the agent list (renamed / no longer flagged), it's kept as an
+  // option so opening the editor never silently changes it.
+  const getAgentOptions = (currentAgent?: string | null): string[] => {
+    const names = Array.from(
+      new Set(
+        agentList
+          .map((a: any) => (a.full_name || a.email || '').trim())
+          .filter(Boolean)
+      )
+    ) as string[];
+    if (currentAgent && !names.includes(currentAgent)) {
+      return [currentAgent, ...names];
+    }
+    return names;
+  };
+
+  // Shared inline editor (select + save/cancel) used by both views.
+  const renderAgentEditor = (order: any) => (
+    <div
+      onClick={(e) => e.stopPropagation()}
+      className="flex items-center gap-1 bg-slate-900 p-1.5 rounded-lg border border-amber-500/50 shadow-lg shadow-amber-500/10"
+    >
+      <UserCheck size={12} className="text-amber-400 shrink-0" />
+      <select
+        value={tempAgent}
+        disabled={isSavingAgent}
+        autoFocus
+        onChange={(e) => setTempAgent(e.target.value)}
+        className="bg-slate-900 text-amber-400 text-[10px] font-bold outline-none w-36 cursor-pointer disabled:opacity-50"
+      >
+        <option value="" className="bg-slate-900 text-slate-400">
+          Main Office (No Agent)
+        </option>
+        {getAgentOptions(order.agent).map((name) => (
+          <option key={name} value={name} className="bg-slate-900 text-white">
+            {name}
+          </option>
+        ))}
+      </select>
+      <button
+        disabled={isSavingAgent}
+        onClick={(e) => {
+          e.stopPropagation();
+          handleChangeAgent(order, tempAgent);
+        }}
+        className="text-emerald-500 p-1 hover:bg-emerald-500/20 rounded disabled:opacity-50"
+      >
+        {isSavingAgent ? (
+          <Loader2 size={14} className="animate-spin" />
+        ) : (
+          <Check size={14} strokeWidth={3} />
+        )}
+      </button>
+      {!isSavingAgent && (
+        <button
+          onClick={(e) => {
+            e.stopPropagation();
+            setIsEditingAgent(null);
+          }}
+          className="text-red-500 p-1"
+        >
+          <XCircle size={14} />
+        </button>
+      )}
+    </div>
+  );
+
+  const startEditingAgent = (order: any) => {
+    setIsEditingAgent(order.id);
+    setTempAgent(order.agent || '');
+  };
 
   // --- VERIFICATION HELPER LOGIC (Auditor-only, Day View) ---
   const openVerificationHelper = () => {
@@ -1868,6 +2018,20 @@ export default function SalesOrderList() {
                         </td>
                         <td className="p-4 font-black uppercase text-[10px] text-slate-300 tracking-tight">
                           {order.client_name || 'Walk-in'}
+                          {isOfficeBranch && (
+                            <div
+                              className={`mt-0.5 flex items-center gap-1 text-[8px] tracking-wider transition-colors duration-500 ${
+                                successId === `${order.id}-agent`
+                                  ? 'text-emerald-400'
+                                  : order.agent
+                                  ? 'text-amber-400/80'
+                                  : 'text-slate-600'
+                              }`}
+                            >
+                              <UserCheck size={9} />
+                              {order.agent || 'Main Office'}
+                            </div>
+                          )}
                         </td>
                         <td className="p-4 text-center">
                           <span className="bg-slate-800 text-slate-500 px-2 py-1 rounded text-[8px] font-black uppercase">
@@ -2142,6 +2306,52 @@ export default function SalesOrderList() {
                                         )}
                                       </div>
                                     </>
+                                  )}
+
+                                  {/* AGENT REASSIGNMENT (office branches only) */}
+                                  {canChangeAgent && (
+                                    <div className="flex items-center gap-2">
+                                      {isEditingAgent === order.id ? (
+                                        renderAgentEditor(order)
+                                      ) : (
+                                        <button
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            startEditingAgent(order);
+                                          }}
+                                          className={`group flex items-center gap-2 px-3 py-1.5 rounded-xl transition-all duration-500 border 
+        ${
+          successId === `${order.id}-agent`
+            ? 'bg-emerald-500/10 border-emerald-500/50 text-emerald-400 shadow-[0_0_15px_rgba(16,185,129,0.2)]'
+            : 'bg-slate-800/50 border-white/5 text-slate-400 hover:border-amber-500/30 hover:text-white'
+        }`}
+                                        >
+                                          {successId === `${order.id}-agent` ? (
+                                            <>
+                                              <CheckCircle2
+                                                size={12}
+                                                className="animate-bounce"
+                                              />
+                                              <span className="text-[9px] font-black uppercase tracking-tighter">
+                                                Updated!
+                                              </span>
+                                            </>
+                                          ) : (
+                                            <>
+                                              <UserCheck
+                                                size={12}
+                                                className="text-amber-500 group-hover:scale-110 transition-transform"
+                                              />
+                                              <span className="text-[9px] font-black uppercase tracking-widest">
+                                                {order.agent
+                                                  ? `Agent: ${order.agent}`
+                                                  : 'Assign Agent'}
+                                              </span>
+                                            </>
+                                          )}
+                                        </button>
+                                      )}
+                                    </div>
                                   )}
                                 </div>
                               </div>
@@ -2558,6 +2768,28 @@ export default function SalesOrderList() {
                                           {so.created_by || 'System'}
                                         </span>
                                       </div>
+                                      {isOfficeBranch && (
+                                        <div
+                                          className={`text-[9px] font-bold flex items-center gap-1 mt-0.5 transition-colors duration-500 ${
+                                            successId === `${so.id}-agent`
+                                              ? 'text-emerald-400'
+                                              : so.agent
+                                              ? 'text-amber-400/80'
+                                              : 'text-slate-600'
+                                          }`}
+                                        >
+                                          <UserCheck
+                                            size={10}
+                                            className="opacity-70"
+                                          />
+                                          <span
+                                            className="truncate w-24"
+                                            title={so.agent || 'Main Office'}
+                                          >
+                                            {so.agent || 'Main Office'}
+                                          </span>
+                                        </div>
+                                      )}
                                     </td>
                                   )}
 
@@ -2714,6 +2946,10 @@ export default function SalesOrderList() {
                                                 <XCircle size={16} />
                                               </button>
                                             </div>
+                                          ) : /* 2b. AGENT EDIT MODE (office only) */
+                                          canChangeAgent &&
+                                            isEditingAgent === so.id ? (
+                                            renderAgentEditor(so)
                                           ) : (
                                             /* 3. DEFAULT STATE (Icons) */
                                             <div className="flex justify-end gap-1.5 opacity-40 group-hover/row:opacity-100 transition-opacity">
@@ -2763,6 +2999,23 @@ export default function SalesOrderList() {
                                               >
                                                 <Store size={18} />
                                               </button>
+
+                                              {canChangeAgent && (
+                                                <button
+                                                  title="Change Agent"
+                                                  onClick={(e) => {
+                                                    e.stopPropagation();
+                                                    startEditingAgent(so);
+                                                  }}
+                                                  className={`p-2 bg-slate-950 border rounded-lg hover:text-amber-400 transition-colors ${
+                                                    successId === `${so.id}-agent`
+                                                      ? 'border-emerald-500/50 text-emerald-400'
+                                                      : 'border-white/5'
+                                                  }`}
+                                                >
+                                                  <UserCheck size={18} />
+                                                </button>
+                                              )}
                                             </div>
                                           )}
                                         </div>
