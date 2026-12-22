@@ -12355,6 +12355,10 @@ function InquiriesPane({
                     branchId={branchId}
                     onSave={(quoteItems) => saveQuoteItems(r.id, quoteItems)}
                     onOpenOrder={() => openInNewOrder(r)}
+                    onMarkQuoted={() =>
+                      updateRow(r, { status: 'QUOTED' }, 'Marked as QUOTED')
+                    }
+                    onToast={onToast}
                   />
                 </div>
               )}
@@ -12516,6 +12520,22 @@ const wordLikeness = (a: string, b: string) => {
   return likeness >= 0.7 ? likeness * 0.95 : 0;
 };
 
+// True when two inventory names are the same product written differently, such
+// as "BIOGESIC TAB 1'S" and "BIOGESIC TABLET 1s". Sizes and counts must agree.
+const sameProductName = (a: string, b: string) => {
+  const key = (name: string) =>
+    name
+      .toLowerCase()
+      .replace(/['’]/g, '')
+      .replace(/[^a-z0-9.%]+/g, ' ')
+      .trim()
+      .split(' ')
+      .map((t) => ITEM_FORMS[t] || t)
+      .sort()
+      .join(' ');
+  return key(a) === key(b);
+};
+
 // Ranks inventory items for one request. A different strength is never picked
 // automatically (500mg is not 250mg), it is only listed as a similar item.
 const rankInventory = (requested: string, hits: InventoryHit[]) => {
@@ -12565,7 +12585,21 @@ const rankInventory = (requested: string, hits: InventoryHit[]) => {
     );
   const best = ranked[0];
   const usable = best && best.wordScore >= 0.7 && !best.strengthConflict;
-  const tied = usable && ranked[1] && ranked[1].score === best.score;
+  // Equally good items need a person to choose, except an out-of-stock
+  // duplicate of the item that is in stock.
+  const tied =
+    usable &&
+    ranked
+      .slice(1)
+      .some(
+        (x) =>
+          x.score === best.score &&
+          !(
+            best.hit.stock > 0 &&
+            x.hit.stock <= 0 &&
+            sameProductName(best.hit.item_name, x.hit.item_name)
+          )
+      );
   return {
     pick: usable ? best.hit : null,
     status: (!usable ? 'NONE' : best.sure && !tied ? 'MATCH' : 'CHECK') as
@@ -12591,16 +12625,71 @@ const quoteStatusStyle: Record<QuoteItem['status'], { label: string; cls: string
   NONE: { label: '✕ NOT FOUND', cls: 'text-red-400' },
 };
 
+// Drafts the reply to the client. Exact stock is mentioned only when we cannot
+// fill the whole quantity.
+const buildInquiryReply = (row: any, items: QuoteItem[]) => {
+  const asked = (i: QuoteItem) => i.requested || i.item_name;
+  const available = items.filter((i) => i.product_id && i.stock > 0);
+  const missing = items.filter((i) => !i.product_id || i.stock <= 0);
+  const lines: string[] = [
+    `Hi ${String(row.customer_name || '').trim() || 'there'},`,
+    '',
+    'Thank you for your inquiry with Econo Pharma Trading. Here is what we have for you:',
+  ];
+  if (available.length > 0) {
+    lines.push('', 'AVAILABLE');
+    let total = 0;
+    available.forEach((i) => {
+      const qty = Math.min(i.qty, i.stock);
+      total += qty * i.price;
+      lines.push(
+        `- ${i.item_name}: ${qty.toLocaleString()} pcs x ${pesoText(i.price)} = ${pesoText(
+          qty * i.price
+        )}${
+          qty < i.qty
+            ? ` (only ${qty.toLocaleString()} of ${i.qty.toLocaleString()} pcs available)`
+            : ''
+        }`
+      );
+    });
+    lines.push('', `TOTAL: ${pesoText(total)}`);
+  }
+  if (missing.length > 0) {
+    lines.push('', 'NOT AVAILABLE RIGHT NOW');
+    missing.forEach((i) => lines.push(`- ${asked(i)}`));
+  }
+  lines.push(
+    '',
+    available.length > 0
+      ? 'Prices and stock may change until your order is confirmed. If you would like to proceed, just reply to this message and we will prepare your order.'
+      : 'We are sorry we cannot fill this for now. Reply to this message if you would like us to look for an alternative.',
+    '',
+    'Thank you,',
+    'Econo Pharma Trading'
+  );
+  return {
+    subject:
+      available.length > 0
+        ? 'Your quotation from Econo Pharma Trading'
+        : 'Your inquiry with Econo Pharma Trading',
+    body: lines.join('\n'),
+  };
+};
+
 function InquiryItems({
   row,
   branchId,
   onSave,
   onOpenOrder,
+  onMarkQuoted,
+  onToast,
 }: {
   row: any;
   branchId: string;
   onSave: (items: QuoteItem[]) => Promise<boolean>;
   onOpenOrder: () => void;
+  onMarkQuoted: () => void;
+  onToast: (msg: string, type?: 'success' | 'error') => void;
 }) {
   const [items, setItems] = useState<QuoteItem[]>(row.quote_items || []);
   const [checked, setChecked] = useState(Array.isArray(row.quote_items));
@@ -12611,6 +12700,7 @@ function InquiryItems({
   const [pickIndex, setPickIndex] = useState<number | null>(null);
   const [search, setSearch] = useState('');
   const [searchHits, setSearchHits] = useState<InventoryHit[]>([]);
+  const [reply, setReply] = useState<{ subject: string; body: string } | null>(null);
   const locked = !!row.order_number;
 
   // ---- Auto-save (short delay, and right away when the card closes) ----
@@ -12631,6 +12721,7 @@ function InquiryItems({
   }, []);
   const change = (next: QuoteItem[]) => {
     setItems(next);
+    setReply(null); // the drafted reply would be out of date
     pending.current = next;
     setSaveState('');
     clearTimeout(timer.current);
@@ -12669,6 +12760,7 @@ function InquiryItems({
 
   const runCheck = async () => {
     setChecking(true);
+    setReply(null);
     setProblem('');
     setPickIndex(null);
     try {
@@ -12801,6 +12893,44 @@ function InquiryItems({
     openPicker(null);
   };
 
+  const openReply = () => {
+    const unsure = items.filter((i) => i.status === 'CHECK').length;
+    if (unsure > 0) {
+      onToast(
+        `Please confirm ${unsure} item${unsure > 1 ? 's' : ''} marked PLEASE CHECK first`,
+        'error'
+      );
+      return;
+    }
+    setReply(buildInquiryReply(row, items));
+  };
+  const copyReply = async () => {
+    if (!reply) return false;
+    try {
+      await navigator.clipboard.writeText(reply.body);
+      return true;
+    } catch {
+      onToast('Could not copy. Please select the text and copy it.', 'error');
+      return false;
+    }
+  };
+  const emailReply = async () => {
+    if (!reply) return;
+    const to = `mailto:${encodeURIComponent(String(row.email).trim())}?subject=${encodeURIComponent(
+      reply.subject
+    )}`;
+    const full = `${to}&body=${encodeURIComponent(reply.body.replace(/\n/g, '\r\n'))}`;
+    if (full.length <= 1900) {
+      window.location.href = full;
+      return;
+    }
+    // Some email apps cut long drafts, so long replies are pasted instead.
+    if (await copyReply()) {
+      onToast('Long message copied. Paste it into the email.', 'success');
+      window.location.href = to;
+    }
+  };
+
   const chosen = items.filter((i) => i.product_id);
   const total = chosen.reduce((sum, i) => sum + i.qty * i.price, 0);
   const mentionsPack = /\b(box|boxes|bx|pack|packs|case|cases|dozen)\b/i.test(
@@ -12813,7 +12943,9 @@ function InquiryItems({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="text-[10px] font-black uppercase tracking-widest text-sky-400">
           Items vs. our inventory
-          {checked && !checking && ` · ${chosen.length} of ${items.length} matched`}
+          {checked && !checking && ` · ${items.filter((i) => i.status === 'MATCH').length} of ${
+              items.length
+            } confirmed`}
         </span>
         <span className="flex items-center gap-2 text-[11px] text-slate-400">
           {saveState}
@@ -13001,8 +13133,18 @@ function InquiryItems({
             + ADD ITEM
           </button>
         )}
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
           <span className="font-black text-white">Total {pesoText(total)}</span>
+          {!locked && (
+            <button
+              onClick={() => (reply ? setReply(null) : openReply())}
+              disabled={checking || items.length === 0}
+              aria-expanded={!!reply}
+              className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-sky-400 font-black disabled:opacity-50"
+            >
+              ✉️ REPLY
+            </button>
+          )}
           {!locked && (
             <button
               onClick={async () => {
@@ -13017,6 +13159,59 @@ function InquiryItems({
           )}
         </div>
       </div>
+
+      {reply && !locked && (
+        <div className="rounded-xl border border-sky-500/30 bg-slate-950 p-3 space-y-2">
+          <div className="text-[11px] text-slate-400">
+            To: {row.email || 'no email given, use COPY for Messenger or text'}
+          </div>
+          {items.some((i) => !i.product_id) && (
+            <div className="text-amber-400 font-bold">
+              ⚠️ Items marked NOT FOUND are listed as not available. Search for
+              them first if you may carry them under another name.
+            </div>
+          )}
+          <input
+            value={reply.subject}
+            onChange={(e) => setReply({ ...reply, subject: e.target.value })}
+            aria-label="Email subject"
+            className={inputClass}
+          />
+          <textarea
+            value={reply.body}
+            onChange={(e) => setReply({ ...reply, body: e.target.value })}
+            aria-label="Reply message"
+            rows={14}
+            className={inputClass}
+          />
+          <div className="flex flex-wrap gap-2">
+            <button
+              onClick={emailReply}
+              disabled={!row.email}
+              className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 font-black disabled:opacity-50"
+              style={{ color: '#fff' }}
+            >
+              OPEN IN EMAIL
+            </button>
+            <button
+              onClick={async () => {
+                if (await copyReply()) onToast('Message copied', 'success');
+              }}
+              className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-white font-black"
+            >
+              COPY
+            </button>
+            {(row.status === 'NEW' || row.status === 'CONTACTED') && (
+              <button
+                onClick={onMarkQuoted}
+                className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-white font-black"
+              >
+                SENT, MARK AS QUOTED
+              </button>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }
