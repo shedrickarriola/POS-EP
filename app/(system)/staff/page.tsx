@@ -4,6 +4,7 @@ import { useRouter } from 'next/navigation';
 import { supabase } from '@/lib/supabase';
 import { createClient } from '@supabase/supabase-js';
 import * as XLSX from 'xlsx';
+import { useCallback, useMemo } from 'react'; // used by InquiriesPane (bottom of file)
 import {
   Package,
   Activity,
@@ -4872,6 +4873,14 @@ export default function StaffDashboard() {
             <h3 className="text-[10px] font-black text-amber-400 uppercase tracking-[0.3em] px-1 italic mb-4">
               OFFICE WORKFLOW
             </h3>
+            {/* ==================== CLIENT INQUIRIES (Google Form -> Supabase) ==================== */}
+            <InquiriesPane
+              branchId={selectedBranch.id}
+              profile={profile}
+              isAdmin={isAdmin}
+              agents={branchAgents}
+              onToast={triggerToast}
+            />
             <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
               {/* ====================== 1. FOR PREPARATION ====================== */}
               <div className="bg-slate-900/40 border border-amber-500/30 rounded-3xl p-4 flex flex-col h-full">
@@ -11645,6 +11654,587 @@ export default function StaffDashboard() {
           </button>
         )}
       </div>
+    </div>
+  );
+}
+
+// ==================== CLIENT INQUIRIES PANE (office branches) ====================
+// Google Form -> Google Sheet -> Supabase `inquiries` -> this pane.
+// Loads OPEN inquiries only (max 200); closed ones load only when clicked.
+
+const REFRESH_MS = 3 * 60 * 1000;
+const WAIT_AMBER_MIN = 30; // no reply yet after 30 minutes = amber
+const WAIT_RED_MIN = 120; // no reply yet after 2 hours = red
+
+const OPEN_STATUSES = ['NEW', 'CONTACTED', 'QUOTED'];
+const CLOSED_STATUSES = ['WON', 'LOST'];
+const PRIORITIES = ['URGENT', 'HIGH', 'NORMAL'];
+const COLUMNS =
+  'id, source, customer_name, business_name, facebook_name, phone, email, customer_type, items, needed_when, estimated_amount, delivery_area, priority, status, matched_client_name, matched_by, assigned_agent, assigned_by, assigned_at, notes, created_at, contacted_at, closed_at';
+
+const EMPTY_FORM = {
+  customer_name: '',
+  business_name: '',
+  facebook_name: '',
+  phone: '',
+  email: '',
+  customer_type: '',
+  items: '',
+  needed_when: '',
+  estimated_amount: '',
+  delivery_area: '',
+};
+
+type View = 'OPEN' | 'UNASSIGNED' | 'URGENT' | 'MINE' | 'CLOSED';
+
+interface Props {
+  branchId: string;
+  profile: any;
+  isAdmin: boolean;
+  agents: any[];
+  onToast: (msg: string, type?: 'success' | 'error') => void;
+}
+
+const sameName = (a?: string | null, b?: string | null) =>
+  !!a && !!b && a.trim().toLowerCase() === b.trim().toLowerCase();
+
+const formatWait = (mins: number) => {
+  if (mins < 1) return 'just now';
+  if (mins < 60) return `${mins}m`;
+  if (mins < 1440) return `${Math.floor(mins / 60)}h ${mins % 60}m`;
+  return `${Math.floor(mins / 1440)}d ${Math.floor((mins % 1440) / 60)}h`;
+};
+const minutesBetween = (from: string, to: number) =>
+  Math.max(0, Math.floor((to - Date.parse(from)) / 60000));
+
+const priorityStyle: Record<string, string> = {
+  URGENT: 'text-red-400 border-red-500/40',
+  HIGH: 'text-amber-400 border-amber-500/40',
+  NORMAL: 'text-slate-400 border-white/10',
+};
+const inputClass =
+  'w-full bg-slate-950 border border-white/10 rounded-xl px-3 py-2 text-sm text-white outline-none';
+const selectClass =
+  'bg-slate-950 border rounded-xl px-2 py-1.5 text-xs font-bold outline-none disabled:opacity-60';
+
+function InquiriesPane({
+  branchId,
+  profile,
+  isAdmin,
+  agents,
+  onToast,
+}: Props) {
+  const [openRows, setOpenRows] = useState<any[]>([]);
+  const [closedRows, setClosedRows] = useState<any[]>([]);
+  const [view, setView] = useState<View>('OPEN');
+  const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState('');
+  const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [noteDraft, setNoteDraft] = useState('');
+  const [savingId, setSavingId] = useState<string | null>(null);
+  const [showAdd, setShowAdd] = useState(false);
+  const [form, setForm] = useState(EMPTY_FORM);
+  const [adding, setAdding] = useState(false);
+  const [now, setNow] = useState(() => Date.now());
+
+  const fetchRows = useCallback(
+    (closed: boolean) =>
+      supabase
+        .from('inquiries')
+        .select(COLUMNS)
+        .eq('branch_id', branchId)
+        .in('status', closed ? CLOSED_STATUSES : OPEN_STATUSES)
+        .order(closed ? 'closed_at' : 'created_at', { ascending: false })
+        .limit(closed ? 50 : 200),
+    [branchId]
+  );
+
+  const load = useCallback(
+    async (closed: boolean) => {
+      setLoading(true);
+      const { data, error } = await fetchRows(closed);
+      if (error) {
+        setLoadError(error.message);
+      } else {
+        setLoadError('');
+        if (closed) setClosedRows(data || []);
+        else setOpenRows(data || []);
+      }
+      setNow(Date.now());
+      setLoading(false);
+    },
+    [fetchRows]
+  );
+
+  // Load on open / branch change, then refresh while the tab is visible.
+  useEffect(() => {
+    let active = true;
+    const run = async () => {
+      if (document.hidden) return;
+      const { data, error } = await fetchRows(false);
+      if (!active) return; // branch changed while loading
+      setLoadError(error ? error.message : '');
+      if (!error) setOpenRows(data || []);
+      setNow(Date.now());
+    };
+    setOpenRows([]);
+    setClosedRows([]);
+    setView('OPEN');
+    setExpandedId(null);
+    run();
+    const interval = setInterval(run, REFRESH_MS);
+    return () => {
+      active = false;
+      clearInterval(interval);
+    };
+  }, [fetchRows]);
+
+  // Keep the waiting time moving without another query.
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), 60 * 1000);
+    return () => clearInterval(t);
+  }, []);
+
+  const agentNames = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          agents
+            .map((a: any) => String(a.full_name || a.email || '').trim())
+            .filter(Boolean)
+        )
+      ).sort((a, b) => a.localeCompare(b)),
+    [agents]
+  );
+
+  const isMine = (r: any) => sameName(r.assigned_agent, profile?.full_name);
+  const counts = {
+    OPEN: openRows.length,
+    UNASSIGNED: openRows.filter((r) => !r.assigned_agent).length,
+    URGENT: openRows.filter((r) => r.priority === 'URGENT').length,
+    MINE: openRows.filter(isMine).length,
+  };
+
+  // Unassigned first, then priority, then longest waiting.
+  const rows =
+    view === 'CLOSED'
+      ? closedRows
+      : openRows
+          .filter((r) =>
+            view === 'UNASSIGNED'
+              ? !r.assigned_agent
+              : view === 'URGENT'
+                ? r.priority === 'URGENT'
+                : view === 'MINE'
+                  ? isMine(r)
+                  : true
+          )
+          .sort(
+            (a, b) =>
+              Number(!!a.assigned_agent) - Number(!!b.assigned_agent) ||
+              PRIORITIES.indexOf(a.priority) - PRIORITIES.indexOf(b.priority) ||
+              Date.parse(a.created_at) - Date.parse(b.created_at)
+          );
+
+  const updateRow = async (row: any, changes: Record<string, any>, msg: string) => {
+    setSavingId(row.id);
+    const { data, error } = await supabase
+      .from('inquiries')
+      .update(changes)
+      .eq('id', row.id)
+      .select(COLUMNS)
+      .single();
+    setSavingId(null);
+    if (error) {
+      onToast(error.message || 'Failed to update inquiry', 'error');
+      return;
+    }
+    const saved: any = data;
+    const isOpen = OPEN_STATUSES.includes(saved.status);
+    const place = (list: any[], keep: boolean) => {
+      if (!keep) return list.filter((r) => r.id !== saved.id);
+      return list.some((r) => r.id === saved.id)
+        ? list.map((r) => (r.id === saved.id ? saved : r))
+        : [saved, ...list];
+    };
+    setOpenRows((prev) => place(prev, isOpen));
+    setClosedRows((prev) => place(prev, !isOpen));
+    onToast(msg, 'success');
+  };
+
+  const toggleExpand = (row: any) => {
+    setExpandedId((prev) => (prev === row.id ? null : row.id));
+    setNoteDraft(row.notes || '');
+  };
+
+  const handleAdd = async () => {
+    setAdding(true);
+    const { error } = await supabase.rpc('add_inquiry', {
+      p_branch_id: branchId,
+      p_data: form,
+    });
+    setAdding(false);
+    if (error) {
+      onToast(`Failed to add inquiry: ${error.message}`, 'error');
+      return;
+    }
+    onToast('Inquiry added', 'success');
+    setShowAdd(false);
+    setForm(EMPTY_FORM);
+    setView('OPEN');
+    load(false);
+  };
+
+  const field = (key: keyof typeof EMPTY_FORM, label: string, type = 'text') => (
+    <label className="block">
+      <span className="text-[10px] font-black uppercase tracking-widest text-slate-400">
+        {label}
+      </span>
+      <input
+        type={type}
+        value={form[key]}
+        onChange={(e) => setForm({ ...form, [key]: e.target.value })}
+        className={inputClass}
+      />
+    </label>
+  );
+  const choice = (key: keyof typeof EMPTY_FORM, label: string, options: string[]) => (
+    <label className="block">
+      <span className="text-[10px] font-black uppercase tracking-widest text-slate-400">
+        {label}
+      </span>
+      <select
+        value={form[key]}
+        onChange={(e) => setForm({ ...form, [key]: e.target.value })}
+        className={inputClass}
+      >
+        <option value="">Select...</option>
+        {options.map((o) => (
+          <option key={o} value={o}>
+            {o}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+
+  const views: { key: View; label: string }[] = [
+    { key: 'OPEN', label: `ALL OPEN ${counts.OPEN}` },
+    { key: 'UNASSIGNED', label: `UNASSIGNED ${counts.UNASSIGNED}` },
+    { key: 'URGENT', label: `URGENT ${counts.URGENT}` },
+    ...(profile?.is_agent
+      ? [{ key: 'MINE' as View, label: `MINE ${counts.MINE}` }]
+      : []),
+    { key: 'CLOSED', label: 'CLOSED' },
+  ];
+
+  return (
+    <div className="bg-slate-900/40 border border-sky-500/30 rounded-3xl p-4 mb-6">
+      <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+        <h4 className="font-black text-sky-400 text-sm">💬 CLIENT INQUIRIES</h4>
+        <div className="flex flex-wrap items-center gap-2">
+          {views.map((v) => (
+            <button
+              key={v.key}
+              onClick={() => {
+                setView(v.key);
+                setExpandedId(null);
+                if (v.key === 'CLOSED') load(true);
+              }}
+              className={`px-3 py-1 rounded-xl border text-[11px] font-black whitespace-nowrap transition-colors text-white ${
+                view === v.key
+                  ? 'bg-slate-800 border-sky-400'
+                  : 'bg-slate-950 border-white/10 hover:border-white/30'
+              }`}
+            >
+              {v.label}
+            </button>
+          ))}
+          <button
+            onClick={() => setShowAdd(true)}
+            className="px-3 py-1 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-[11px] font-black whitespace-nowrap flex items-center gap-1"
+            style={{ color: '#fff' }}
+          >
+            <Plus size={12} /> ADD INQUIRY
+          </button>
+          <button
+            onClick={() => load(view === 'CLOSED')}
+            disabled={loading}
+            title="Refresh"
+            aria-label="Refresh inquiries"
+            className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-white"
+          >
+            <RefreshCw size={12} className={loading ? 'animate-spin' : ''} />
+          </button>
+        </div>
+      </div>
+
+      {loadError && (
+        <div className="mb-3 px-4 py-2 rounded-xl bg-slate-950 border border-red-500/40 text-xs font-bold text-red-400">
+          Could not load inquiries: {loadError}
+        </div>
+      )}
+
+      <div className="space-y-2 overflow-auto max-h-[460px] pr-1">
+        {rows.length === 0 && !loadError && (
+          <div className="py-8 text-center text-xs text-slate-400">
+            {loading ? 'Loading...' : 'No inquiries here.'}
+          </div>
+        )}
+        {rows.map((r) => {
+          const expanded = expandedId === r.id;
+          const saving = savingId === r.id;
+          const waited = minutesBetween(r.created_at, now);
+          const waitColor =
+            waited >= WAIT_RED_MIN
+              ? 'text-red-400'
+              : waited >= WAIT_AMBER_MIN
+                ? 'text-amber-400'
+                : 'text-slate-400';
+          const canAssign = isAdmin || (!profile?.is_agent && !r.assigned_agent);
+          const known = ['MAIN OFFICE', ...agentNames].find((n) =>
+            sameName(n, r.assigned_agent)
+          );
+          return (
+            <div
+              key={r.id}
+              className={`bg-slate-950 border rounded-2xl p-3 ${
+                r.assigned_agent ? 'border-white/10' : 'border-amber-500/40'
+              }`}
+            >
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <button
+                  onClick={() => toggleExpand(r)}
+                  aria-expanded={expanded}
+                  className="flex-1 min-w-[200px] text-left"
+                >
+                  <div className="font-black text-sm text-white">
+                    {r.customer_name}
+                    {r.business_name && (
+                      <span className="text-slate-400"> · {r.business_name}</span>
+                    )}
+                  </div>
+                  <div className="text-xs text-slate-300 mt-0.5 line-clamp-2 break-words">
+                    {r.items || 'No items given'}
+                  </div>
+                  <div className="text-[11px] text-slate-400 mt-1">
+                    {[r.customer_type, r.delivery_area, r.needed_when, r.estimated_amount]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </div>
+                  <div className="flex flex-wrap gap-x-3 text-[11px] font-bold mt-1">
+                    {r.status === 'NEW' ? (
+                      <span className={waitColor}>
+                        ⏱ No reply yet: {formatWait(waited)}
+                      </span>
+                    ) : (
+                      r.contacted_at && (
+                        <span className="text-slate-400">
+                          Replied after{' '}
+                          {formatWait(
+                            minutesBetween(r.created_at, Date.parse(r.contacted_at))
+                          )}
+                        </span>
+                      )
+                    )}
+                    {r.matched_client_name && (
+                      <span className="text-emerald-400">
+                        ✓ Existing client: {r.matched_client_name}
+                      </span>
+                    )}
+                  </div>
+                </button>
+                <div className="flex flex-wrap gap-2">
+                  <select
+                    aria-label="Priority"
+                    value={r.priority}
+                    disabled={saving}
+                    onChange={(e) =>
+                      updateRow(r, { priority: e.target.value }, 'Priority updated')
+                    }
+                    className={`${selectClass} ${priorityStyle[r.priority]}`}
+                  >
+                    {PRIORITIES.map((p) => (
+                      <option key={p} value={p}>
+                        {p}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    aria-label="Status"
+                    value={r.status}
+                    disabled={saving}
+                    onChange={(e) =>
+                      updateRow(
+                        r,
+                        { status: e.target.value },
+                        `Marked as ${e.target.value}`
+                      )
+                    }
+                    className={`${selectClass} border-white/10 text-sky-400`}
+                  >
+                    {[...OPEN_STATUSES, ...CLOSED_STATUSES].map((s) => (
+                      <option key={s} value={s}>
+                        {s}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    aria-label="Assigned agent"
+                    value={known || r.assigned_agent || ''}
+                    disabled={saving || !canAssign}
+                    title={
+                      canAssign
+                        ? 'Assign agent'
+                        : 'Only an admin can reassign; agents cannot assign'
+                    }
+                    onChange={(e) =>
+                      updateRow(
+                        r,
+                        { assigned_agent: e.target.value || null },
+                        e.target.value
+                          ? `Assigned to ${e.target.value}`
+                          : 'Set to Unassigned'
+                      )
+                    }
+                    className={`${selectClass} ${
+                      r.assigned_agent
+                        ? 'border-white/10 text-white'
+                        : 'border-amber-500/40 text-amber-400'
+                    }`}
+                  >
+                    <option value="">UNASSIGNED</option>
+                    <option value="MAIN OFFICE">MAIN OFFICE</option>
+                    {r.assigned_agent && !known && (
+                      <option value={r.assigned_agent}>{r.assigned_agent}</option>
+                    )}
+                    {agentNames.map((n) => (
+                      <option key={n} value={n}>
+                        {n}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              {expanded && (
+                <div className="mt-3 pt-3 border-t border-white/10 space-y-3 text-xs text-slate-300">
+                  <div className="whitespace-pre-wrap break-words">{r.items}</div>
+                  <div className="flex flex-wrap gap-x-4 gap-y-1">
+                    {r.phone && (
+                      <a
+                        href={`tel:${String(r.phone).replace(/[^\d+]/g, '')}`}
+                        className="font-bold text-sky-400"
+                      >
+                        📞 {r.phone}
+                      </a>
+                    )}
+                    {r.email && (
+                      <a href={`mailto:${r.email}`} className="font-bold text-sky-400">
+                        ✉️ {r.email}
+                      </a>
+                    )}
+                    {r.facebook_name && <span>Facebook: {r.facebook_name}</span>}
+                  </div>
+                  <div className="text-[11px] text-slate-400">
+                    Received {new Date(r.created_at).toLocaleString('en-PH')} via{' '}
+                    {r.source === 'FORM' ? 'Google Form' : 'staff entry'}
+                    {r.matched_by && ` · Client matched by ${r.matched_by.toLowerCase()}`}
+                    {r.assigned_by &&
+                      ` · ${r.assigned_agent ? 'Assigned' : 'Unassigned'} ${
+                        r.assigned_by === 'AUTO'
+                          ? 'automatically'
+                          : `by ${r.assigned_by}`
+                      } ${new Date(r.assigned_at).toLocaleString('en-PH')}`}
+                  </div>
+                  <div className="flex gap-2">
+                    <textarea
+                      value={noteDraft}
+                      onChange={(e) => setNoteDraft(e.target.value)}
+                      placeholder="Notes..."
+                      aria-label="Notes"
+                      rows={2}
+                      className={inputClass}
+                    />
+                    <button
+                      onClick={() =>
+                        updateRow(r, { notes: noteDraft.trim() || null }, 'Notes saved')
+                      }
+                      disabled={saving || noteDraft.trim() === (r.notes || '')}
+                      className="px-4 rounded-xl bg-slate-800 hover:bg-slate-700 text-white font-black disabled:opacity-50"
+                    >
+                      SAVE
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+
+      {showAdd && (
+        <div className="fixed inset-0 z-[3100] flex items-center justify-center bg-slate-950/90 backdrop-blur-sm p-4">
+          <div className="bg-slate-900 border border-white/10 rounded-3xl w-full max-w-lg p-6 max-h-[90vh] overflow-auto">
+            <h2 className="text-lg font-black text-emerald-400 mb-4">ADD INQUIRY</h2>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {field('customer_name', 'Name *')}
+              {field('business_name', 'Business name')}
+              {field('phone', 'Mobile number', 'tel')}
+              {field('email', 'Email', 'email')}
+              {field('facebook_name', 'Facebook name')}
+              {field('delivery_area', 'Delivery area')}
+              {choice('customer_type', 'Type', [
+                'Drugstore',
+                'Clinic',
+                'Hospital',
+                'Reseller',
+                'Personal use',
+              ])}
+              {choice('needed_when', 'When needed', [
+                'Today or tomorrow',
+                'Within 3 days',
+                'Within this week',
+                'No rush, just asking',
+              ])}
+              {choice('estimated_amount', 'Estimated amount', [
+                'Below ₱5,000',
+                '₱5,000 to ₱20,000',
+                '₱20,000 to ₱50,000',
+                'Above ₱50,000',
+                'Not sure yet',
+              ])}
+            </div>
+            <label className="block mt-3">
+              <span className="text-[10px] font-black uppercase tracking-widest text-slate-400">
+                Items and quantities
+              </span>
+              <textarea
+                rows={3}
+                value={form.items}
+                onChange={(e) => setForm({ ...form, items: e.target.value })}
+                className={inputClass}
+              />
+            </label>
+            <div className="flex gap-3 pt-4">
+              <button
+                onClick={() => setShowAdd(false)}
+                className="flex-1 py-3 bg-slate-800 text-white font-bold rounded-2xl"
+              >
+                CANCEL
+              </button>
+              <button
+                onClick={handleAdd}
+                disabled={adding || !form.customer_name.trim()}
+                className="flex-1 py-3 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 font-bold rounded-2xl"
+                style={{ color: '#fff' }}
+              >
+                {adding ? 'SAVING...' : 'SAVE INQUIRY'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
