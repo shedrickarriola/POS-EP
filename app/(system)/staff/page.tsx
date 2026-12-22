@@ -11687,6 +11687,18 @@ const EMPTY_FORM = {
 
 type View = 'OPEN' | 'UNASSIGNED' | 'URGENT' | 'MINE' | 'CLOSED';
 
+// Status / inquiry date filter. Dates are Philippine dates (YYYY-MM-DD).
+const NO_FILTER = { status: '', from: '', to: '' };
+const formatInquiryDate = (iso: string) =>
+  new Date(iso).toLocaleString('en-PH', {
+    timeZone: 'Asia/Manila',
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+
 interface Props {
   branchId: string;
   profile: any;
@@ -11727,6 +11739,10 @@ function InquiriesPane({
   const [openRows, setOpenRows] = useState<any[]>([]);
   const [closedRows, setClosedRows] = useState<any[]>([]);
   const [view, setView] = useState<View>('OPEN');
+  const [filter, setFilter] = useState(NO_FILTER);
+  const [filteredRows, setFilteredRows] = useState<any[]>([]);
+  const [filterReload, setFilterReload] = useState(0);
+  const isFiltering = !!(filter.status || filter.from || filter.to);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState('');
   const [expandedId, setExpandedId] = useState<string | null>(null);
@@ -11780,6 +11796,7 @@ function InquiriesPane({
     setOpenRows([]);
     setClosedRows([]);
     setView('OPEN');
+    setFilter(NO_FILTER);
     setExpandedId(null);
     run();
     const interval = setInterval(run, REFRESH_MS);
@@ -11788,6 +11805,34 @@ function InquiriesPane({
       clearInterval(interval);
     };
   }, [fetchRows]);
+
+  // Status / date filter: searches open AND closed inquiries, only when used.
+  useEffect(() => {
+    if (!filter.status && !filter.from && !filter.to) {
+      setFilteredRows([]);
+      return;
+    }
+    let active = true;
+    const run = async () => {
+      setLoading(true);
+      let q = supabase.from('inquiries').select(COLUMNS).eq('branch_id', branchId);
+      if (filter.status) q = q.eq('status', filter.status);
+      if (filter.from) q = q.gte('created_at', `${filter.from}T00:00:00+08:00`);
+      if (filter.to) q = q.lte('created_at', `${filter.to}T23:59:59.999+08:00`);
+      const { data, error } = await q
+        .order('created_at', { ascending: false })
+        .limit(200);
+      if (!active) return; // filter changed while loading
+      setLoadError(error ? error.message : '');
+      setFilteredRows(error ? [] : data || []);
+      setNow(Date.now());
+      setLoading(false);
+    };
+    run();
+    return () => {
+      active = false;
+    };
+  }, [branchId, filter, filterReload]);
 
   // Keep the waiting time moving without another query.
   useEffect(() => {
@@ -11816,8 +11861,10 @@ function InquiriesPane({
   };
 
   // Unassigned first, then priority, then longest waiting.
-  const rows =
-    view === 'CLOSED'
+  // Filtered results are listed newest first.
+  const rows = isFiltering
+    ? filteredRows
+    : view === 'CLOSED'
       ? closedRows
       : openRows
           .filter((r) =>
@@ -11859,6 +11906,7 @@ function InquiriesPane({
     };
     setOpenRows((prev) => place(prev, isOpen));
     setClosedRows((prev) => place(prev, !isOpen));
+    setFilteredRows((prev) => prev.map((r) => (r.id === saved.id ? saved : r)));
     onToast(msg, 'success');
   };
 
@@ -11882,6 +11930,7 @@ function InquiriesPane({
     setShowAdd(false);
     setForm(EMPTY_FORM);
     setView('OPEN');
+    setFilter(NO_FILTER);
     load(false);
   };
 
@@ -11938,11 +11987,12 @@ function InquiriesPane({
               key={v.key}
               onClick={() => {
                 setView(v.key);
+                setFilter(NO_FILTER);
                 setExpandedId(null);
                 if (v.key === 'CLOSED') load(true);
               }}
               className={`px-3 py-1 rounded-xl border text-[11px] font-black whitespace-nowrap transition-colors text-white ${
-                view === v.key
+                view === v.key && !isFiltering
                   ? 'bg-slate-800 border-sky-400'
                   : 'bg-slate-950 border-white/10 hover:border-white/30'
               }`}
@@ -11958,7 +12008,11 @@ function InquiriesPane({
             <Plus size={12} /> ADD INQUIRY
           </button>
           <button
-            onClick={() => load(view === 'CLOSED')}
+            onClick={() =>
+              isFiltering
+                ? setFilterReload((n) => n + 1)
+                : load(view === 'CLOSED')
+            }
             disabled={loading}
             title="Refresh"
             aria-label="Refresh inquiries"
@@ -11967,6 +12021,63 @@ function InquiriesPane({
             <RefreshCw size={12} className={loading ? 'animate-spin' : ''} />
           </button>
         </div>
+      </div>
+
+      {/* STATUS + INQUIRY DATE FILTER */}
+      <div className="flex flex-wrap items-center gap-2 mb-3 text-[11px] font-bold text-slate-400">
+        <label className="flex items-center gap-1">
+          STATUS
+          <select
+            aria-label="Filter by status"
+            value={filter.status}
+            onChange={(e) => setFilter({ ...filter, status: e.target.value })}
+            className={`${selectClass} border-white/10 text-white`}
+          >
+            <option value="">ANY</option>
+            {[...OPEN_STATUSES, ...CLOSED_STATUSES].map((s) => (
+              <option key={s} value={s}>
+                {s}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="flex items-center gap-1">
+          FROM
+          <input
+            type="date"
+            aria-label="Inquiry date from"
+            value={filter.from}
+            max={filter.to || undefined}
+            onChange={(e) => setFilter({ ...filter, from: e.target.value })}
+            className={`${selectClass} border-white/10 text-white`}
+          />
+        </label>
+        <label className="flex items-center gap-1">
+          TO
+          <input
+            type="date"
+            aria-label="Inquiry date to"
+            value={filter.to}
+            min={filter.from || undefined}
+            onChange={(e) => setFilter({ ...filter, to: e.target.value })}
+            className={`${selectClass} border-white/10 text-white`}
+          />
+        </label>
+        {isFiltering && (
+          <>
+            <button
+              onClick={() => setFilter(NO_FILTER)}
+              className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-white font-black"
+            >
+              CLEAR
+            </button>
+            <span>
+              {filteredRows.length === 200
+                ? 'Latest 200 shown'
+                : `${filteredRows.length} found`}
+            </span>
+          </>
+        )}
       </div>
 
       {loadError && (
@@ -12023,6 +12134,9 @@ function InquiriesPane({
                       .join(' · ')}
                   </div>
                   <div className="flex flex-wrap gap-x-3 text-[11px] font-bold mt-1">
+                    <span className="text-slate-400">
+                      📅 {formatInquiryDate(r.created_at)}
+                    </span>
                     {r.status === 'NEW' ? (
                       <span className={waitColor}>
                         ⏱ No reply yet: {formatWait(waited)}
@@ -12137,7 +12251,7 @@ function InquiriesPane({
                     {r.facebook_name && <span>Facebook: {r.facebook_name}</span>}
                   </div>
                   <div className="text-[11px] text-slate-400">
-                    Received {new Date(r.created_at).toLocaleString('en-PH')} via{' '}
+                    Received via{' '}
                     {r.source === 'FORM' ? 'Google Form' : 'staff entry'}
                     {r.matched_by && ` · Client matched by ${r.matched_by.toLowerCase()}`}
                     {r.assigned_by &&
