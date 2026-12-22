@@ -4,7 +4,8 @@ import { useRouter } from 'next/navigation';
 import { supabase } from '@/lib/supabase';
 import { createClient } from '@supabase/supabase-js';
 import * as XLSX from 'xlsx';
-import { useCallback, useMemo } from 'react'; // used by InquiriesPane (bottom of file)
+import { useCallback, useMemo, useRef } from 'react'; // used by InquiriesPane (bottom of file)
+import { parseInvoiceText } from '@/app/actions/parseInvoice'; // same AI as New Order
 import {
   Package,
   Activity,
@@ -4879,6 +4880,8 @@ export default function StaffDashboard() {
               profile={profile}
               isAdmin={isAdmin}
               agents={branchAgents}
+              canCreateSale={canCreateNewSale}
+              saleBlockedReason={blockingReason}
               onToast={triggerToast}
             />
             <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
@@ -11670,7 +11673,7 @@ const OPEN_STATUSES = ['NEW', 'CONTACTED', 'QUOTED'];
 const CLOSED_STATUSES = ['WON', 'LOST'];
 const PRIORITIES = ['URGENT', 'HIGH', 'NORMAL'];
 const COLUMNS =
-  'id, source, customer_name, business_name, facebook_name, phone, email, customer_type, items, needed_when, estimated_amount, delivery_area, priority, status, matched_client_name, matched_by, assigned_agent, assigned_by, assigned_at, notes, created_at, contacted_at, closed_at';
+  'id, source, customer_name, business_name, facebook_name, phone, email, customer_type, items, needed_when, estimated_amount, delivery_area, priority, status, matched_client_name, matched_by, assigned_agent, assigned_by, assigned_at, notes, created_at, contacted_at, closed_at, quote_items, order_number';
 
 const EMPTY_FORM = {
   customer_name: '',
@@ -11704,6 +11707,9 @@ interface Props {
   profile: any;
   isAdmin: boolean;
   agents: any[];
+  // Same rule as the NEW SALE button (remittance check etc.)
+  canCreateSale: boolean;
+  saleBlockedReason: string;
   onToast: (msg: string, type?: 'success' | 'error') => void;
 }
 
@@ -11734,8 +11740,11 @@ function InquiriesPane({
   profile,
   isAdmin,
   agents,
+  canCreateSale,
+  saleBlockedReason,
   onToast,
 }: Props) {
+  const router = useRouter();
   const [openRows, setOpenRows] = useState<any[]>([]);
   const [closedRows, setClosedRows] = useState<any[]>([]);
   const [view, setView] = useState<View>('OPEN');
@@ -11746,7 +11755,9 @@ function InquiriesPane({
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState('');
   const [expandedId, setExpandedId] = useState<string | null>(null);
-  const [noteDraft, setNoteDraft] = useState('');
+  const [statusCounts, setStatusCounts] = useState<Record<string, number> | null>(
+    null
+  );
   const [savingId, setSavingId] = useState<string | null>(null);
   const [showAdd, setShowAdd] = useState(false);
   const [form, setForm] = useState(EMPTY_FORM);
@@ -11782,11 +11793,35 @@ function InquiriesPane({
     [fetchRows]
   );
 
+  // Count per status for the filter: one small query, follows the date filter.
+  const loadCounts = useCallback(async () => {
+    const { data, error } = await supabase.rpc('inquiry_counts', {
+      p_branch_id: branchId,
+      p_from: filter.from || null,
+      p_to: filter.to || null,
+    });
+    if (error) {
+      setStatusCounts(null); // counts are simply hidden if unavailable
+      return;
+    }
+    const next: Record<string, number> = {};
+    (data || []).forEach((c: any) => {
+      next[c.status] = Number(c.total);
+    });
+    setStatusCounts(next);
+  }, [branchId, filter.from, filter.to]);
+  useEffect(() => {
+    loadCounts();
+  }, [loadCounts, openRows]);
+  const countOf = (statuses: string[]) =>
+    statuses.reduce((sum, s) => sum + (statusCounts?.[s] || 0), 0);
+  const countLabel = (statuses: string[]) =>
+    statusCounts ? ` (${countOf(statuses)})` : '';
+
   // Load on open / branch change, then refresh while the tab is visible.
   useEffect(() => {
     let active = true;
     const run = async () => {
-      if (document.hidden) return;
       const { data, error } = await fetchRows(false);
       if (!active) return; // branch changed while loading
       setLoadError(error ? error.message : '');
@@ -11799,10 +11834,16 @@ function InquiriesPane({
     setFilter(NO_FILTER);
     setExpandedId(null);
     run();
-    const interval = setInterval(run, REFRESH_MS);
+    const runIfVisible = () => {
+      if (!document.hidden) run();
+    };
+    const interval = setInterval(runIfVisible, REFRESH_MS);
+    // Coming back to the tab shows new inquiries right away.
+    document.addEventListener('visibilitychange', runIfVisible);
     return () => {
       active = false;
       clearInterval(interval);
+      document.removeEventListener('visibilitychange', runIfVisible);
     };
   }, [fetchRows]);
 
@@ -11910,9 +11951,36 @@ function InquiriesPane({
     onToast(msg, 'success');
   };
 
-  const toggleExpand = (row: any) => {
+  const toggleExpand = (row: any) =>
     setExpandedId((prev) => (prev === row.id ? null : row.id));
-    setNoteDraft(row.notes || '');
+
+  // Saves the matched items quietly (no toast on every small edit).
+  const saveQuoteItems = async (rowId: string, quoteItems: QuoteItem[]) => {
+    const { error } = await supabase
+      .from('inquiries')
+      .update({ quote_items: quoteItems })
+      .eq('id', rowId);
+    if (error) {
+      onToast(`Failed to save items: ${error.message}`, 'error');
+      return false;
+    }
+    const patch = (list: any[]) =>
+      list.map((r) => (r.id === rowId ? { ...r, quote_items: quoteItems } : r));
+    setOpenRows(patch);
+    setClosedRows(patch);
+    setFilteredRows(patch);
+    return true;
+  };
+
+  const openInNewOrder = (row: any) => {
+    if (!canCreateSale) {
+      onToast(
+        `${saleBlockedReason || 'New Sale is locked'}. Please complete remittance first.`,
+        'error'
+      );
+      return;
+    }
+    router.push(`/staff/order/new?inquiry=${row.id}`);
   };
 
   const handleAdd = async () => {
@@ -11974,7 +12042,13 @@ function InquiriesPane({
     ...(profile?.is_agent
       ? [{ key: 'MINE' as View, label: `MINE ${counts.MINE}` }]
       : []),
-    { key: 'CLOSED', label: 'CLOSED' },
+    {
+      key: 'CLOSED',
+      label:
+        statusCounts && !filter.from && !filter.to
+          ? `CLOSED ${countOf(CLOSED_STATUSES)}`
+          : 'CLOSED',
+    },
   ];
 
   return (
@@ -12033,10 +12107,13 @@ function InquiriesPane({
             onChange={(e) => setFilter({ ...filter, status: e.target.value })}
             className={`${selectClass} border-white/10 text-white`}
           >
-            <option value="">ANY</option>
+            <option value="">
+              ANY{countLabel([...OPEN_STATUSES, ...CLOSED_STATUSES])}
+            </option>
             {[...OPEN_STATUSES, ...CLOSED_STATUSES].map((s) => (
               <option key={s} value={s}>
                 {s}
+                {countLabel([s])}
               </option>
             ))}
           </select>
@@ -12072,9 +12149,14 @@ function InquiriesPane({
               CLEAR
             </button>
             <span>
-              {filteredRows.length === 200
-                ? 'Latest 200 shown'
-                : `${filteredRows.length} found`}
+              {statusCounts
+                ? countOf(
+                    filter.status
+                      ? [filter.status]
+                      : [...OPEN_STATUSES, ...CLOSED_STATUSES]
+                  )
+                : filteredRows.length}{' '}
+              found{filteredRows.length === 200 && ' (latest 200 shown)'}
             </span>
           </>
         )}
@@ -12086,7 +12168,7 @@ function InquiriesPane({
         </div>
       )}
 
-      <div className="space-y-2 overflow-auto max-h-[460px] pr-1">
+      <div className="space-y-2 overflow-auto max-h-[700px] pr-1">
         {rows.length === 0 && !loadError && (
           <div className="py-8 text-center text-xs text-slate-400">
             {loading ? 'Loading...' : 'No inquiries here.'}
@@ -12150,6 +12232,9 @@ function InquiriesPane({
                           )}
                         </span>
                       )
+                    )}
+                    {r.order_number && (
+                      <span className="text-sky-400">🧾 {r.order_number}</span>
                     )}
                     {r.matched_client_name && (
                       <span className="text-emerald-400">
@@ -12261,25 +12346,16 @@ function InquiriesPane({
                           : `by ${r.assigned_by}`
                       } ${new Date(r.assigned_at).toLocaleString('en-PH')}`}
                   </div>
-                  <div className="flex gap-2">
-                    <textarea
-                      value={noteDraft}
-                      onChange={(e) => setNoteDraft(e.target.value)}
-                      placeholder="Notes..."
-                      aria-label="Notes"
-                      rows={2}
-                      className={inputClass}
-                    />
-                    <button
-                      onClick={() =>
-                        updateRow(r, { notes: noteDraft.trim() || null }, 'Notes saved')
-                      }
-                      disabled={saving || noteDraft.trim() === (r.notes || '')}
-                      className="px-4 rounded-xl bg-slate-800 hover:bg-slate-700 text-white font-black disabled:opacity-50"
-                    >
-                      SAVE
-                    </button>
-                  </div>
+                  {r.notes && (
+                    <div className="text-slate-400">Notes: {r.notes}</div>
+                  )}
+                  <InquiryItems
+                    key={r.id}
+                    row={r}
+                    branchId={branchId}
+                    onSave={(quoteItems) => saveQuoteItems(r.id, quoteItems)}
+                    onOpenOrder={() => openInNewOrder(r)}
+                  />
                 </div>
               )}
             </div>
@@ -12349,6 +12425,598 @@ function InquiriesPane({
           </div>
         </div>
       )}
+    </div>
+  );
+}
+
+// ==================== INQUIRY ITEMS: AI READ + INVENTORY MATCH ====================
+// 1. The same AI used by New Order (Paste Text) reads what the client typed.
+// 2. Each item is compared with this branch's inventory.
+// 3. Staff confirm or change the match; edits save by themselves.
+// 4. OPEN IN NEW ORDER carries everything over for the quotation / order.
+
+interface QuoteItem {
+  requested: string; // what the client asked for
+  qty: number;
+  product_id: string; // '' = no inventory item chosen
+  item_name: string;
+  price: number;
+  stock: number;
+  status: 'MATCH' | 'CHECK' | 'NONE';
+}
+interface InventoryHit {
+  id: string;
+  item_name: string;
+  price: number;
+  stock: number;
+}
+
+const MAX_AI_ITEMS = 40;
+const ITEM_FORMS: Record<string, string> = {
+  tablet: 'tab', tablets: 'tab', tabs: 'tab', tab: 'tab',
+  capsule: 'cap', capsules: 'cap', caps: 'cap', cap: 'cap',
+  syrup: 'syr', syr: 'syr',
+  suspension: 'susp', susp: 'susp',
+  cream: 'cream', ointment: 'oint', oint: 'oint', gel: 'gel',
+  drops: 'drops', drop: 'drops',
+  injection: 'inj', inj: 'inj', ampule: 'inj', vial: 'inj',
+};
+const ITEM_IGNORED = new Set(
+  'pcs pc piece pieces box boxes bx pack packs bottle bottles bot btl case cases and the for with per each'.split(
+    ' '
+  )
+);
+
+// Splits a product name into words, strengths (500mg) and forms (tab, cap).
+const readItemName = (raw: string) => {
+  const tokens = raw
+    .toLowerCase()
+    .replace(/(\d),(?=\d{3})/g, '$1')
+    .replace(/(\d)\s+(?=(mg|mcg|ml|g|gm|iu|l|cc|%)(?![a-z]))/g, '$1')
+    .replace(/[^a-z0-9.%]+/g, ' ')
+    .split(' ')
+    .map((t) => t.replace(/^\.+|\.+$/g, ''))
+    .filter(Boolean);
+  const words: string[] = [];
+  const strengths: string[] = [];
+  const forms: string[] = [];
+  tokens.forEach((t) => {
+    const m = t.match(/^(\d+(?:\.\d+)?)(mg|mcg|ml|g|gm|iu|l|cc|%)$/);
+    if (m) {
+      const n = Number(m[1]);
+      if (m[2] === 'g' || m[2] === 'gm') strengths.push(`${n * 1000}mg`);
+      else if (m[2] === 'l') strengths.push(`${n * 1000}ml`);
+      else strengths.push(`${n}${m[2] === 'cc' ? 'ml' : m[2]}`);
+    } else if (ITEM_FORMS[t]) forms.push(ITEM_FORMS[t]);
+    else if (/[a-z]/.test(t) && t.length >= 3 && !ITEM_IGNORED.has(t)) words.push(t);
+  });
+  return { words, strengths, forms };
+};
+
+const editDistance = (a: string, b: string) => {
+  let prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    const cur = [i];
+    for (let j = 1; j <= b.length; j++) {
+      cur[j] = Math.min(
+        prev[j] + 1,
+        cur[j - 1] + 1,
+        prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1)
+      );
+    }
+    prev = cur;
+  }
+  return prev[b.length];
+};
+const wordLikeness = (a: string, b: string) => {
+  if (a === b) return 1;
+  const short = Math.min(a.length, b.length);
+  if (short >= 4 && (a.startsWith(b) || b.startsWith(a))) return 0.85;
+  const likeness = 1 - editDistance(a, b) / Math.max(a.length, b.length);
+  return likeness >= 0.7 ? likeness * 0.95 : 0;
+};
+
+// Ranks inventory items for one request. A different strength is never picked
+// automatically (500mg is not 250mg), it is only listed as a similar item.
+const rankInventory = (requested: string, hits: InventoryHit[]) => {
+  const want = readItemName(requested);
+  const ranked = hits
+    .map((hit) => {
+      const have = readItemName(hit.item_name);
+      const scores = want.words.map((w) =>
+        Math.max(0, ...have.words.map((h) => wordLikeness(w, h)))
+      );
+      const wordScore = scores.length
+        ? scores.reduce((sum, n) => sum + n, 0) / scores.length
+        : 0;
+      const strengthFound = want.strengths.every((x) => have.strengths.includes(x));
+      const strengthConflict =
+        want.strengths.length > 0 && have.strengths.length > 0 && !strengthFound;
+      const formConflict =
+        want.forms.length > 0 &&
+        have.forms.length > 0 &&
+        !want.forms.some((f) => have.forms.includes(f));
+      const extraWords = Math.max(0, have.words.length - want.words.length);
+      return {
+        hit,
+        wordScore,
+        strengthConflict,
+        sure:
+          scores.length > 0 &&
+          scores.every((n) => n === 1) &&
+          !formConflict &&
+          strengthFound &&
+          have.strengths.every((x) => want.strengths.includes(x)) &&
+          extraWords === 0,
+        score:
+          wordScore -
+          (strengthConflict ? 0.3 : 0) -
+          (!strengthConflict && !strengthFound ? 0.05 : 0) -
+          (formConflict ? 0.1 : 0) -
+          Math.min(extraWords, 5) * 0.02,
+      };
+    })
+    .filter((x) => x.wordScore >= 0.45)
+    .sort(
+      (a, b) =>
+        b.score - a.score ||
+        Number(b.hit.stock > 0) - Number(a.hit.stock > 0) ||
+        a.hit.item_name.localeCompare(b.hit.item_name)
+    );
+  const best = ranked[0];
+  const usable = best && best.wordScore >= 0.7 && !best.strengthConflict;
+  const tied = usable && ranked[1] && ranked[1].score === best.score;
+  return {
+    pick: usable ? best.hit : null,
+    status: (!usable ? 'NONE' : best.sure && !tied ? 'MATCH' : 'CHECK') as
+      QuoteItem['status'],
+    similar: ranked.slice(0, 6).map((x) => x.hit),
+  };
+};
+
+const toInventoryHit = (p: any): InventoryHit => ({
+  id: String(p.id),
+  item_name: p.item_name || 'Unnamed Item',
+  price: Number(p.price || 0),
+  stock: Number(p.stock || 0),
+});
+const pesoText = (n: number) =>
+  `₱${n.toLocaleString('en-PH', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
+const quoteStatusStyle: Record<QuoteItem['status'], { label: string; cls: string }> = {
+  MATCH: { label: '✓ MATCH', cls: 'text-emerald-400' },
+  CHECK: { label: '? PLEASE CHECK', cls: 'text-amber-400' },
+  NONE: { label: '✕ NOT FOUND', cls: 'text-red-400' },
+};
+
+function InquiryItems({
+  row,
+  branchId,
+  onSave,
+  onOpenOrder,
+}: {
+  row: any;
+  branchId: string;
+  onSave: (items: QuoteItem[]) => Promise<boolean>;
+  onOpenOrder: () => void;
+}) {
+  const [items, setItems] = useState<QuoteItem[]>(row.quote_items || []);
+  const [checked, setChecked] = useState(Array.isArray(row.quote_items));
+  const [checking, setChecking] = useState(false);
+  const [problem, setProblem] = useState('');
+  const [saveState, setSaveState] = useState<'' | 'Saving...' | 'Saved'>('');
+  const [similar, setSimilar] = useState<Record<number, InventoryHit[]>>({});
+  const [pickIndex, setPickIndex] = useState<number | null>(null);
+  const [search, setSearch] = useState('');
+  const [searchHits, setSearchHits] = useState<InventoryHit[]>([]);
+  const locked = !!row.order_number;
+
+  // ---- Auto-save (short delay, and right away when the card closes) ----
+  const saveRef = useRef(onSave);
+  saveRef.current = onSave;
+  const pending = useRef<QuoteItem[] | null>(null);
+  const timer = useRef<any>(null);
+  const flush = useCallback(async () => {
+    clearTimeout(timer.current);
+    if (!pending.current) return true;
+    const toSave = pending.current;
+    pending.current = null;
+    setSaveState('Saving...');
+    const ok = await saveRef.current(toSave);
+    if (!ok && !pending.current) pending.current = toSave; // try again later
+    setSaveState(ok ? 'Saved' : '');
+    return ok;
+  }, []);
+  const change = (next: QuoteItem[]) => {
+    setItems(next);
+    pending.current = next;
+    setSaveState('');
+    clearTimeout(timer.current);
+    timer.current = setTimeout(flush, 800);
+  };
+  useEffect(
+    () => () => {
+      flush();
+    },
+    [flush]
+  );
+
+  // ---- Inventory lookup: one small query per item, never the whole list ----
+  const findInventory = async (requested: string): Promise<InventoryHit[]> => {
+    const { words } = readItemName(requested);
+    // First letters only, so small misspellings are still found.
+    const parts = Array.from(
+      new Set(
+        [...words]
+          .sort((a, b) => b.length - a.length)
+          .slice(0, 3)
+          .map((w) => w.replace(/[^a-z0-9]/g, '').slice(0, 4))
+          .filter((w) => w.length >= 3)
+      )
+    );
+    if (parts.length === 0) return [];
+    const { data, error } = await supabase
+      .from('inventory')
+      .select('id, item_name, price, stock')
+      .eq('branch_id', branchId)
+      .or(parts.map((w) => `item_name.ilike.%${w}%`).join(','))
+      .limit(300);
+    if (error) throw error;
+    return (data || []).map(toInventoryHit);
+  };
+
+  const runCheck = async () => {
+    setChecking(true);
+    setProblem('');
+    setPickIndex(null);
+    try {
+      const extracted: any = await parseInvoiceText(row.items);
+      if (!extracted || extracted.error) {
+        throw new Error(extracted?.error || 'The AI gave no answer');
+      }
+      const list: any[] = (
+        Array.isArray(extracted) ? extracted : extracted.items || extracted.data || []
+      )
+        .map((x: any) => ({
+          requested: String(x.item_name || x.name || '').trim(),
+          qty: Math.max(1, Math.round(parseFloat(x.qty || x.quantity) || 1)),
+        }))
+        .filter((x: any) => x.requested)
+        .slice(0, MAX_AI_ITEMS);
+      if (list.length === 0) throw new Error('No items found in the message');
+
+      const nextSimilar: Record<number, InventoryHit[]> = {};
+      const next: QuoteItem[] = [];
+      // 5 at a time, to stay light on Supabase
+      for (let i = 0; i < list.length; i += 5) {
+        const batch = list.slice(i, i + 5);
+        const hits = await Promise.all(batch.map((x) => findInventory(x.requested)));
+        batch.forEach((x, k) => {
+          const result = rankInventory(x.requested, hits[k]);
+          nextSimilar[i + k] = result.similar;
+          next.push({
+            requested: x.requested,
+            qty: x.qty,
+            product_id: result.pick?.id || '',
+            item_name: result.pick?.item_name || '',
+            price: result.pick?.price || 0,
+            stock: result.pick?.stock || 0,
+            status: result.status,
+          });
+        });
+      }
+      setSimilar(nextSimilar);
+      setItems(next);
+      setChecked(true);
+      pending.current = next;
+      await flush();
+    } catch (err: any) {
+      setProblem(err?.message || 'Could not check the items');
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  // First time opened: check automatically. Later: just refresh price + stock.
+  const started = useRef(false);
+  useEffect(() => {
+    if (started.current) return;
+    started.current = true;
+    if (!checked) {
+      if (row.items && !locked && row.status !== 'LOST') runCheck();
+      return;
+    }
+    const ids = items.map((i) => i.product_id).filter(Boolean);
+    if (locked || ids.length === 0) return;
+    supabase
+      .from('inventory')
+      .select('id, item_name, price, stock')
+      .in('id', ids)
+      .then(({ data }: any) => {
+        if (!data) return;
+        const live = new Map<string, InventoryHit>(
+          data.map((p: any) => [String(p.id), toInventoryHit(p)])
+        );
+        setItems((prev) =>
+          prev.map((i) => {
+            const p = live.get(i.product_id);
+            return p
+              ? { ...i, item_name: p.item_name, price: p.price, stock: p.stock }
+              : i;
+          })
+        );
+      });
+  }, []);
+
+  // Manual search while choosing an item
+  useEffect(() => {
+    const term = search.trim().replace(/[%,()]/g, ' ').trim();
+    if (pickIndex === null || term.length < 2) {
+      setSearchHits([]);
+      return;
+    }
+    let active = true;
+    const t = setTimeout(async () => {
+      const { data } = await supabase
+        .from('inventory')
+        .select('id, item_name, price, stock')
+        .eq('branch_id', branchId)
+        .ilike('item_name', `%${term}%`)
+        .order('item_name', { ascending: true })
+        .limit(20);
+      if (active) setSearchHits((data || []).map(toInventoryHit));
+    }, 300);
+    return () => {
+      active = false;
+      clearTimeout(t);
+    };
+  }, [search, pickIndex, branchId]);
+
+  const openPicker = (index: number | null) => {
+    setPickIndex((prev) => (prev === index ? null : index));
+    setSearch('');
+  };
+  const choose = (index: number, p: InventoryHit) => {
+    change(
+      items.map((i, k) =>
+        k === index
+          ? {
+              ...i,
+              product_id: p.id,
+              item_name: p.item_name,
+              price: p.price,
+              stock: p.stock,
+              status: 'MATCH' as const,
+            }
+          : i
+      )
+    );
+    openPicker(null);
+  };
+  const removeAt = (index: number) => {
+    change(items.filter((_, k) => k !== index));
+    setSimilar({});
+    openPicker(null);
+  };
+
+  const chosen = items.filter((i) => i.product_id);
+  const total = chosen.reduce((sum, i) => sum + i.qty * i.price, 0);
+  const mentionsPack = /\b(box|boxes|bx|pack|packs|case|cases|dozen)\b/i.test(
+    row.items || ''
+  );
+  const options = search.trim().length >= 2 ? searchHits : similar[pickIndex ?? -1] || [];
+
+  return (
+    <div className="rounded-xl border border-white/10 bg-slate-900/40 p-3 space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-[10px] font-black uppercase tracking-widest text-sky-400">
+          Items vs. our inventory
+          {checked && !checking && ` · ${chosen.length} of ${items.length} matched`}
+        </span>
+        <span className="flex items-center gap-2 text-[11px] text-slate-400">
+          {saveState}
+          {!locked && row.items && (
+            <button
+              onClick={() => {
+                if (
+                  !checked ||
+                  window.confirm('Check again with AI? This replaces the list below.')
+                )
+                  runCheck();
+              }}
+              disabled={checking}
+              className="px-3 py-1 rounded-xl bg-slate-800 hover:bg-slate-700 text-white font-black disabled:opacity-50"
+            >
+              {checking ? 'CHECKING...' : checked ? '✨ CHECK AGAIN' : '✨ CHECK WITH AI'}
+            </button>
+          )}
+        </span>
+      </div>
+
+      {problem && (
+        <div className="text-red-400 font-bold">
+          Could not check the items: {problem}. Try again, or add them by hand.
+        </div>
+      )}
+      {mentionsPack && items.length > 0 && !locked && (
+        <div className="text-amber-400 font-bold">
+          ⚠️ The client mentioned boxes or packs. Our price and stock are per
+          piece, so please check each quantity.
+        </div>
+      )}
+
+      {items.map((item, index) => {
+        const style = quoteStatusStyle[item.status];
+        const short = item.product_id && item.stock < item.qty;
+        return (
+          <div key={index} className="border-t border-white/10 pt-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="flex-1 min-w-[180px]">
+                <div className="text-[11px] text-slate-400">
+                  Asked: {item.requested || 'added by staff'}
+                </div>
+                <div className="font-bold text-white break-words">
+                  {item.item_name || 'No inventory item chosen'}
+                </div>
+                <div className="flex flex-wrap gap-x-3 text-[11px] font-bold">
+                  <span className={style.cls}>{style.label}</span>
+                  {item.product_id && (
+                    <>
+                      <span className={short ? 'text-red-400' : 'text-slate-400'}>
+                        Stock {item.stock.toLocaleString()}
+                        {short &&
+                          (item.stock > 0
+                            ? ` (short by ${(item.qty - item.stock).toLocaleString()})`
+                            : ' (out of stock)')}
+                      </span>
+                      <span className="text-slate-400">{pesoText(item.price)} each</span>
+                    </>
+                  )}
+                </div>
+              </div>
+              <input
+                type="number"
+                min={1}
+                aria-label={`Quantity for ${item.requested || item.item_name}`}
+                value={item.qty || ''}
+                disabled={locked}
+                onChange={(e) =>
+                  change(
+                    items.map((i, k) =>
+                      k === index
+                        ? { ...i, qty: Math.max(0, Math.floor(Number(e.target.value))) }
+                        : i
+                    )
+                  )
+                }
+                onBlur={() => {
+                  if (item.qty < 1)
+                    change(items.map((i, k) => (k === index ? { ...i, qty: 1 } : i)));
+                }}
+                className="w-20 bg-slate-950 border border-white/10 rounded-xl px-2 py-1.5 text-center font-bold text-white outline-none"
+              />
+              <span className="w-24 text-right font-black text-white">
+                {item.product_id ? pesoText(item.qty * item.price) : '—'}
+              </span>
+              {!locked && (
+                <>
+                  {item.status === 'CHECK' && (
+                    <button
+                      onClick={() =>
+                        change(
+                          items.map((i, k) =>
+                            k === index ? { ...i, status: 'MATCH' as const } : i
+                          )
+                        )
+                      }
+                      className="px-2 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 font-black"
+                      style={{ color: '#fff' }}
+                    >
+                      CORRECT
+                    </button>
+                  )}
+                  <button
+                    onClick={() => openPicker(index)}
+                    aria-expanded={pickIndex === index}
+                    className="px-2 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-white font-black"
+                  >
+                    {item.product_id ? 'CHANGE' : 'FIND ITEM'}
+                  </button>
+                  <button
+                    onClick={() => removeAt(index)}
+                    aria-label={`Remove ${item.requested || item.item_name}`}
+                    className="px-2 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-red-400 font-black"
+                  >
+                    ✕
+                  </button>
+                </>
+              )}
+            </div>
+            {pickIndex === index && (
+              <div className="mt-2 rounded-xl border border-white/10 bg-slate-950 p-2">
+                <input
+                  autoFocus
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder="Search inventory..."
+                  aria-label="Search inventory"
+                  className={inputClass}
+                />
+                <div className="max-h-48 overflow-auto mt-1">
+                  {options.map((p) => (
+                    <button
+                      key={p.id}
+                      onClick={() => choose(index, p)}
+                      className="w-full flex justify-between gap-3 text-left px-2 py-1.5 rounded-lg hover:bg-slate-800 text-white"
+                    >
+                      <span className="break-words">{p.item_name}</span>
+                      <span className="whitespace-nowrap text-slate-400">
+                        {pesoText(p.price)} · {p.stock.toLocaleString()} in stock
+                      </span>
+                    </button>
+                  ))}
+                  {options.length === 0 && (
+                    <div className="px-2 py-1.5 text-slate-400">
+                      {search.trim().length >= 2
+                        ? 'No item found.'
+                        : 'Type at least 2 letters.'}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        );
+      })}
+
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/10 pt-2">
+        {locked ? (
+          <span className="font-bold text-sky-400">
+            Order {row.order_number} was created from this inquiry.
+          </span>
+        ) : (
+          <button
+            onClick={() => {
+              change([
+                ...items,
+                {
+                  requested: '',
+                  qty: 1,
+                  product_id: '',
+                  item_name: '',
+                  price: 0,
+                  stock: 0,
+                  status: 'NONE',
+                },
+              ]);
+              setChecked(true);
+              setPickIndex(items.length);
+              setSearch('');
+            }}
+            disabled={checking}
+            className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-white font-black disabled:opacity-50"
+          >
+            + ADD ITEM
+          </button>
+        )}
+        <div className="flex items-center gap-3">
+          <span className="font-black text-white">Total {pesoText(total)}</span>
+          {!locked && (
+            <button
+              onClick={async () => {
+                if (await flush()) onOpenOrder();
+              }}
+              disabled={checking || chosen.length === 0}
+              className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 font-black disabled:opacity-50"
+              style={{ color: '#fff' }}
+            >
+              QUOTE / ORDER →
+            </button>
+          )}
+        </div>
+      </div>
     </div>
   );
 }

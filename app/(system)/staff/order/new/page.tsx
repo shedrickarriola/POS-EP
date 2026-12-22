@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState, useMemo, useEffect, useLayoutEffect } from 'react';
+import { useRef } from 'react'; // used by the StaffHub inquiry loader
 import { supabase } from '@/lib/supabase';
 import { useRouter } from 'next/navigation';
 import {
@@ -1652,8 +1653,152 @@ export default function NewOrderPOS() {
   const [confirmedSONumber, setConfirmedSONumber] = useState<string>('');
   const [loadingQuotation, setLoadingQuotation] = useState(false);
 
+  // ==================== FROM A STAFFHUB INQUIRY (?inquiry=<id>) ====================
+  // StaffHub's CLIENT INQUIRIES pane opens this page with the matched items.
+  // Quotation -> marks the inquiry QUOTED. Commit -> marks it WON and saves
+  // the SO number. Both also save the items as edited here.
+  const [inquiry, setInquiry] = useState<any>(null);
+  const [inquiryError, setInquiryError] = useState('');
+  const inquiryStarted = useRef(false);
+
+  useEffect(() => {
+    // Wait until the branch, clients and agents have finished loading.
+    if (inquiryStarted.current || !currentBranchId || refreshing) return;
+    inquiryStarted.current = true;
+    const inquiryId = new URLSearchParams(window.location.search).get('inquiry');
+    if (!inquiryId || !isOfficeUse) return;
+
+    const loadInquiry = async () => {
+      const { data: inq, error } = await supabase
+        .from('inquiries')
+        .select(
+          'id, customer_name, business_name, phone, status, matched_client_name, assigned_agent, quote_items, order_number'
+        )
+        .eq('id', inquiryId)
+        .eq('branch_id', currentBranchId)
+        .maybeSingle();
+      if (error) throw error;
+      if (!inq) throw new Error('Inquiry not found for this branch.');
+      if (inq.order_number) {
+        throw new Error(`This inquiry already has an order: ${inq.order_number}.`);
+      }
+
+      const saved: any[] = Array.isArray(inq.quote_items) ? inq.quote_items : [];
+      const ids = saved.map((s) => s.product_id).filter(Boolean);
+      const live: Record<string, any> = {};
+      if (ids.length > 0) {
+        const { data: rows, error: invError } = await supabase
+          .from('inventory')
+          .select('*')
+          .eq('branch_id', currentBranchId)
+          .in('id', ids);
+        if (invError) throw invError;
+        (rows || []).forEach((p: any) => {
+          live[p.id] = p;
+        });
+      }
+
+      // Current price, cost and stock, read the same way as fetchInventory.
+      const loaded: OrderLineItem[] = saved.map((s) => {
+        const p = live[s.product_id];
+        return {
+          id: crypto.randomUUID(),
+          product_id: p ? p.id : '',
+          item_name: p ? p.item_name || 'Unnamed Item' : s.requested || s.item_name || '',
+          type: p?.item_type ? String(p.item_type).toLowerCase().trim() : 'generic',
+          qty: Math.max(1, Number(s.qty) || 1),
+          stock_on_hand: Number(p?.stock || 0),
+          price_piece: Number(p?.price_piece ?? p?.price ?? 0),
+          buy_cost: Number(p?.buy_cost || 0),
+          discount_percent: 0,
+          is_override: false,
+          match_status: !p ? 'none' : s.status === 'MATCH' ? 'exact' : 'fuzzy',
+          lot_number: '',
+          expiry_date: '',
+        };
+      });
+      if (loaded.length > 0) {
+        setItems(loaded);
+        setSearchTerms(loaded.map((i) => (i.product_id ? '' : i.item_name)));
+        loaded.forEach((i, idx) => {
+          if (i.product_id) fetchAvailableLots(i.item_name, idx);
+        });
+      }
+
+      // Client + terms + agent, same rules as choosing them by hand.
+      const same = (a?: string | null, b?: string | null) =>
+        !!a && !!b && a.trim().toLowerCase() === b.trim().toLowerCase();
+      const client = officeClients.find((c) =>
+        same(c.client_name, inq.matched_client_name)
+      );
+      if (client) {
+        setClientName(client.client_name);
+        setSelectedClientTerms(client.allowed_terms ?? 0);
+      } else {
+        setNewClientName(inq.business_name || inq.customer_name || '');
+      }
+      const agent =
+        agents.find((a) => same(a.full_name, inq.assigned_agent)) ||
+        (inq.assigned_agent
+          ? undefined
+          : agents.find((a) => same(a.full_name, client?.agent)));
+      if (agent) setSelectedAgent(agent.full_name);
+
+      setInquiry(inq);
+    };
+    loadInquiry().catch((err: any) =>
+      setInquiryError(err?.message || 'Could not load the inquiry.')
+    );
+  }, [currentBranchId, refreshing, isOfficeUse, officeClients, agents]);
+
+  // Saves this page's result back to the inquiry. Never blocks a quotation or
+  // an order that already went through.
+  const updateInquiry = async (changes: Record<string, any>) => {
+    if (!inquiry) return;
+    const { error } = await supabase
+      .from('inquiries')
+      .update({
+        ...changes,
+        quote_items: items
+          .filter((i) => i.product_id)
+          .map((i) => ({
+            requested: i.item_name,
+            qty: Number(i.qty),
+            product_id: i.product_id,
+            item_name: i.item_name,
+            price: Number(i.price_piece),
+            stock: Number(i.stock_on_hand),
+            status: 'MATCH',
+          })),
+      })
+      .eq('id', inquiry.id);
+    if (error) {
+      console.warn('Inquiry update failed (non-critical):', error);
+      setInquiryError(
+        `Saved, but the inquiry in StaffHub was not updated: ${error.message}`
+      );
+      return;
+    }
+    setInquiry((prev: any) => (prev ? { ...prev, ...changes } : prev));
+  };
+
   const handleSubmit = async () => {
     if (!metrics.isValid || loading) return;
+
+    // Inquiry already turned into an order (another staff member, another tab)
+    if (inquiry) {
+      setLoading(true); // no double commit while checking
+      const { data: latest } = await supabase
+        .from('inquiries')
+        .select('order_number')
+        .eq('id', inquiry.id)
+        .maybeSingle();
+      if (latest?.order_number) {
+        alert(`This inquiry already has an order: ${latest.order_number}.`);
+        setLoading(false);
+        return;
+      }
+    }
 
     if (!validateExpiryDates()) {
       setLoading(false);
@@ -1964,6 +2109,9 @@ export default function NewOrderPOS() {
         console.warn('Solo heal failed (non-critical):', healErr);
       }
 
+      // Came from a StaffHub inquiry: mark it WON with this SO number.
+      await updateInquiry({ status: 'WON', order_number: order.order_number });
+
       setShowSuccess(true);
     } catch (err: any) {
       console.error('Submit Error:', err);
@@ -2197,6 +2345,13 @@ export default function NewOrderPOS() {
 
       const fileName = `${new Date().toISOString().slice(0, 10)}_QUOTATION.pdf`;
       doc.save(fileName);
+      if (inquiry) {
+        await updateInquiry(
+          inquiry.status === 'NEW' || inquiry.status === 'CONTACTED'
+            ? { status: 'QUOTED' }
+            : {}
+        );
+      }
     } catch (err: any) {
       console.error(err);
       alert('Failed to generate quotation: ' + err.message);
@@ -2206,6 +2361,8 @@ export default function NewOrderPOS() {
   };
 
   const resetForm = () => {
+    setInquiry(null);
+    setInquiryError('');
     setClientName('WALK-IN');
     setCashReceived(0);
     setSearchTerms(['']);
@@ -3244,6 +3401,29 @@ export default function NewOrderPOS() {
 
       {/* MAIN CONTENT */}
       <main className="flex-1 p-5 pb-[500px] space-y-4">
+        {/* FROM A STAFFHUB INQUIRY */}
+        {inquiryError && (
+          <div className="px-4 py-2 rounded-xl border border-red-500/30 bg-slate-900 text-red-400 text-xs font-bold">
+            {inquiryError}
+          </div>
+        )}
+        {inquiry && (
+          <div className="px-4 py-2 rounded-xl border border-blue-500/30 bg-slate-900 text-xs text-slate-300">
+            <span className="font-black text-blue-400">💬 FROM INQUIRY:</span>{' '}
+            <span className="font-bold text-white">
+              {inquiry.customer_name}
+              {inquiry.business_name ? ` · ${inquiry.business_name}` : ''}
+            </span>
+            {inquiry.phone ? ` · ${inquiry.phone}` : ''}
+            {clientName === 'WALK-IN' && (
+              <span className="text-amber-400 font-bold">
+                {' '}
+                · Before committing, choose the client or &quot;+ Add New
+                Client&quot;.
+              </span>
+            )}
+          </div>
+        )}
         <div className="flex justify-between items-end">
           <div className="w-1/4">
             <label className="text-[10px] font-black text-slate-500 uppercase mb-1.5 block tracking-wider">
